@@ -43,6 +43,12 @@ TITLE = branding.APP_NAME
 # 计划任务会带这个参数启动。不带 = 客户手动双击了图标。
 AUTO_FLAGS = ("--auto", "-auto", "/auto")
 
+# 安装器装完后用这个参数验机：只读检查，不碰客户端、不点鼠标。
+SELFTEST_FLAG = "--selftest"
+
+# 卸载入口：安装器把它写进「应用和功能」的卸载命令，也放到开始菜单里。
+UNINSTALL_FLAG = "--uninstall"
+
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -185,9 +191,196 @@ def is_auto_start() -> bool:
     return any(a.lower() in AUTO_FLAGS for a in sys.argv[1:])
 
 
+def uninstall_flow() -> int:
+    """卸载：关掉其他实例 → 删自启 → 删快捷方式 → 删注册表 → 延时删目录。
+
+    为什么卸载逻辑放在主程序里而不是单独的 uninstall.exe：安装包 60 MB 里
+    塞的是整个运行时，多复制一份 uninstall.exe 就是白占 60 MB 磁盘。主程序
+    本来就在目标目录里，让它自己处理卸载，体积零成本。
+    """
+    from app.winui import MB_ICONWARNING, MB_YESNO, IDYES, msgbox
+    from installer import core
+
+    here = branding.data_dir()
+
+    # 程序装在 Program Files 里，删文件要管理员权限。普通权限时用 runas 把
+    # 自己重启一次（客户会看到一次 UAC），提权后的实例才真正执行删除。
+    if not core.is_admin():
+        try:
+            r = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", sys.executable, "--uninstall", here, 1)
+            if r > 32:
+                return 0
+        except Exception:
+            pass
+        msgbox("卸载需要管理员权限。\n\n请右键点击程序图标，选择「以管理员身份运行」，"
+               "或从「设置 → 应用」里卸载。",
+               "需要管理员权限", MB_ICONWARNING)
+        return 1
+
+    if msgbox(f"确定卸载「{branding.APP_NAME}」吗？\n\n"
+              f"将删除：\n"
+              f"  · 程序目录  {here}\n"
+              f"  · 桌面与开始菜单快捷方式\n"
+              f"  · 开机自动启动项\n"
+              f"  · 已保存的账号密码与运行日志\n\n"
+              f"卸载后如需继续使用，要重新安装并重新填一次账号密码。",
+              "卸载确认", MB_YESNO | MB_ICONWARNING) != IDYES:
+        return 0
+
+    # 先停掉别的实例（计划任务可能刚拉起一个），它们会锁住 exe 导致删不掉
+    try:
+        import psutil
+        me = os.getpid()
+        for p in psutil.process_iter(["name", "pid"]):
+            if (p.info.get("name") or "").lower() == "esezvizassist.exe" \
+                    and p.info.get("pid") != me:
+                try:
+                    p.kill()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    # 每一步独立容错：任何一步失败都不能拦住后面的清理。
+    # 踩过 —— schtasks 被组策略禁用时抛异常，整个卸载中断，目录和快捷方式全留着。
+    for name, step in (("关闭开机自启", core.disable_autostart),
+                       ("删除快捷方式", core.remove_shortcuts),
+                       ("删除卸载登记", core.remove_uninstall)):
+        try:
+            step()
+        except Exception:
+            pass
+
+    try:
+        core.schedule_self_delete(here)
+    except Exception:
+        pass
+    return 0
+
+
+def selftest() -> int:
+    """环境自检：只读，不拉起客户端、不点鼠标、不改配置。
+
+    安装器装完后会执行 `ESEzvizAssist.exe --selftest`，凭退出码判断这台机器
+    到底能不能跑。客户机上最常见的两个隐形坑：
+
+      1. 没装 VC++ 运行库 —— 进程根本起不来（NTSTATUS 0xC0000135），安装器
+         只能看到「启动失败」，据此提示装运行库；
+      2. 屏幕分辨率不到 1920×1080 —— 模板全部匹配不上，程序会一直报
+         「没找到视频监控入口」，客户以为是权限问题，其实是屏幕小。
+
+    结果同时写 logs/selftest.txt：窗口模式的 exe 没有 stdout，安装器和客户
+    都靠这个文件看细节。
+    """
+    lines = []
+    fails = []
+
+    def rec(name, good, detail=""):
+        lines.append(f"{'[OK]  ' if good else '[FAIL]'} {name}" + (f"   {detail}" if detail else ""))
+        if not good:
+            fails.append(name)
+        return good
+
+    # --- 1. 系统版本：Python 3.13 需要 Windows 8.1+，实际在 Win10 以下不可用 ---
+    try:
+        v = sys.getwindowsversion()
+        rec("操作系统", v.major >= 10,
+            f"Windows {v.major}.{v.minor} Build {v.build}")
+        if v.major < 10:
+            lines.append("       需要 Windows 10 及以上（Win7/Win8 不支持）")
+    except Exception as e:
+        rec("操作系统", False, f"{type(e).__name__}: {e}")
+
+    # --- 2. 原生依赖逐个 import：缺 DLL 会在这里炸，而不是等到点登录才发现 ---
+    for mod, tips in (("numpy", "数值计算"),
+                      ("cv2", "模板匹配（缺 VC++ 运行库会失败）"),
+                      ("psutil", "进程管理"),
+                      ("win32gui", "窗口操作"),
+                      ("win32api", "窗口操作"),
+                      ("win32con", "窗口操作")):
+        try:
+            m = __import__(mod)
+            ver = getattr(m, "__version__", "")
+            rec(f"依赖 {mod}", True, f"{tips}{('  v' + ver) if ver else ''}")
+        except Exception as e:
+            rec(f"依赖 {mod}", False, f"{type(e).__name__}: {e}")
+
+    # --- 3. 模板文件：少了任何一个，对应环节就永远匹配不到 ---
+    need = ["video_card.png", "patrol_icon.png", "patrol_running.png",
+            "refresh_btn.png", "no_device.png", "video_tab.png", "reload_btn.png"]
+    missing = [n for n in need if not os.path.isfile(os.path.join(TPL_DIR, n))]
+    rec("界面模板", not missing,
+        f"{len(need)} 个齐备" if not missing else f"缺: {', '.join(missing)}")
+
+    # --- 4. 截屏：整套自动化的眼睛，且分辨率直接决定模板能不能对上 ---
+    try:
+        from app import vision
+        img = vision.grab_screen()
+        h, w = img.shape[:2]
+        rec("屏幕截取", True, f"{w}×{h}")
+        rec("屏幕分辨率", w >= 1920 and h >= 1080,
+            "1920×1080 基准" if w >= 1920 and h >= 1080
+            else f"{w}×{h} 低于基准 1920×1080，模板可能匹配不上；"
+                 f"请把显示缩放设为 100%")
+    except Exception as e:
+        rec("屏幕截取", False, f"{type(e).__name__}: {e}")
+
+    # --- 5. 目录可写：日志、截图、配置都要落在这里 ---
+    try:
+        d = branding.data_dir()
+        os.makedirs(d, exist_ok=True)
+        probe = os.path.join(d, ".selftest_probe")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write("ok")
+        os.remove(probe)
+        rec("数据目录可写", True, d)
+    except Exception as e:
+        rec("数据目录可写", False, f"{type(e).__name__}: {e}")
+
+    # --- 6. 萤石云客户端：没装就别指望能干活，但这不算环境故障 ---
+    try:
+        from app.config import DEFAULTS, Config as _Cfg
+        hit = ""
+        for cand in (r"C:\Program Files (x86)\ESEzvizClient\ESEzvizClient.exe",
+                     r"C:\Program Files\ESEzvizClient\ESEzvizClient.exe",
+                     DEFAULTS.get("client_exe", "")):
+            if cand and os.path.isfile(cand):
+                hit = cand
+                break
+        lines.append(f"[INFO] 萤石云客户端   {hit or '未检测到（首次运行时会提示安装路径）'}")
+    except Exception:
+        pass
+
+    lines.append("")
+    lines.append(f"结论：{'全部通过' if not fails else '有问题 —— ' + '、'.join(fails)}")
+    text = "\n".join(lines)
+
+    try:
+        path = os.path.join(branding.data_dir(), "logs", "selftest.txt")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text + "\n")
+    except Exception:
+        path = ""
+    try:
+        print(text)
+    except Exception:
+        pass
+    return 0 if not fails else 1
+
+
 def main() -> int:
     hide_console()
     winapi.ensure_dpi_aware()
+
+    # 安装器的验机入口：跑完立刻退出，不进入任何自动化流程
+    if any(a.lower() == SELFTEST_FLAG for a in sys.argv[1:]):
+        return selftest()
+
+    # 卸载入口：必须在单实例检查之前，否则旧实例占着互斥量就卸不干净
+    if any(a.lower() == UNINSTALL_FLAG for a in sys.argv[1:]):
+        return uninstall_flow()
 
     log = get_logger()
     auto = is_auto_start()

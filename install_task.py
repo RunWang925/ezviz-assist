@@ -40,7 +40,9 @@ TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
     <Principal id="Author">
       <UserId>{user}</UserId>
       <LogonType>InteractiveToken</LogonType>
-      <RunLevel>LeastPrivilege</RunLevel>
+      <!-- HighestAvailable：程序装在 Program Files 里，只有管理员身份才能在线
+           更新时覆盖自己的 exe。InteractiveToken 保证跑在用户会话里。 -->
+      <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
   <Settings>

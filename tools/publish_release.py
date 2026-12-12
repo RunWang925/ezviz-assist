@@ -113,9 +113,17 @@ def main():
     name = os.path.basename(zip_path)
     notes = args.notes or f"v{ver}"
 
+    # 一起传上去的资产：zip 是给「在线更新」用的（客户端下载后 robocopy 覆盖），
+    # Setup.exe 是给「首次安装」用的（客户双击装到 Program Files）。
+    files = [zip_path]
+    setup_exe = os.path.join(BASE, "dist", f"ESEzvizAssist-{ver}-Setup.exe")
+    if os.path.isfile(setup_exe):
+        files.append(setup_exe)
+
     print(f"仓库      : {OWNER_REPO}")
     print(f"标签      : {tag}")
-    print(f"安装包    : {zip_path} ({size / 1048576:.2f} MB)")
+    for f in files:
+        print(f"资产      : {os.path.basename(f)} ({os.path.getsize(f) / 1048576:.2f} MB)")
     print(f"说明      : {notes}")
 
     if args.dry_run:
@@ -161,20 +169,28 @@ def main():
 
     rel_id = rel["id"]
     existing = {a.get("name"): a.get("id") for a in rel.get("assets", [])}
-    if name in existing:
-        print(f"[2/2] 资产 {name} 已存在，先删除旧的")
-        api(f"/repos/{OWNER_REPO}/releases/assets/{existing[name]}", token, method="DELETE")
 
-    ctype = mimetypes.guess_type(name)[0] or "application/octet-stream"
-    upload_url = (f"https://uploads.github.com/repos/{OWNER_REPO}"
-                  f"/releases/{rel_id}/assets?name={urllib.request.quote(name)}")
-    status, body = api(upload_url, token, method="POST", raw_file=zip_path,
-                       content_type=ctype)
-    if status not in (200, 201):
-        print(f"资产上传失败 HTTP {status}: {body}")
-        return 4
-    dl = body.get("browser_download_url", "")
-    print(f"[2/2] 资产已上传：{dl}")
+    dl = ""
+    for idx, path in enumerate(files, 1):
+        fname = os.path.basename(path)
+        tag_step = f"[2/2] ({idx}/{len(files)})"
+        if fname in existing:
+            print(f"{tag_step} 资产 {fname} 已存在，先删旧的")
+            api(f"/repos/{OWNER_REPO}/releases/assets/{existing[fname]}",
+                token, method="DELETE")
+
+        ctype = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+        upload_url = (f"https://uploads.github.com/repos/{OWNER_REPO}"
+                      f"/releases/{rel_id}/assets?name={urllib.request.quote(fname)}")
+        status, body = api(upload_url, token, method="POST", raw_file=path,
+                           content_type=ctype)
+        if status not in (200, 201):
+            print(f"{tag_step} 资产上传失败 HTTP {status}: {body}")
+            return 4
+        got = body.get("browser_download_url", "")
+        print(f"{tag_step} 已上传：{got}")
+        if path == zip_path:
+            dl = got
 
     # 3) 用匿名身份验证一遍客户端的下载链路
     print("\n验证匿名可下载（客户机就是这条路）：")

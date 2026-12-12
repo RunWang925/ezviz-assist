@@ -29,6 +29,7 @@ exe 新版 / dll 旧版混着跑，必炸。zip 解压后整目录 robocopy 覆�
 覆盖掉就等于把客户账号密码清空了。
 `logs/` —— 排查问题的现场记录不能丢。
 """
+import ctypes
 import hashlib
 import json
 import os
@@ -503,6 +504,20 @@ def build_installer(workdir: str, src: str, dst: str, run_exe: str) -> str:
         f.write(_INSTALLER_BAT)
 
     cmd = ["cmd.exe", "/c", bat, src, dst, run_exe]
+
+    # 装到 Program Files 时，普通权限的 robocopy 会被系统拒绝（拒绝访问）。
+    # 这种情况用 runas 重新提权启动更新器：客户会看到一次 UAC，点「是」即可。
+    # 从计划任务启动的实例本身已是管理员（HighestAvailable），不会走到这里。
+    if not _dir_writable(dst):
+        try:
+            params = " ".join(f'"{x}"' for x in cmd)
+            r = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", cmd[0], params, workdir, 0)
+            if r > 32:
+                return bat
+        except Exception:
+            pass
+
     subprocess.Popen(
         cmd,
         cwd=workdir,
@@ -513,6 +528,18 @@ def build_installer(workdir: str, src: str, dst: str, run_exe: str) -> str:
         close_fds=True,
     )
     return bat
+
+
+def _dir_writable(path: str) -> bool:
+    """能不能往安装目录里写/删文件——决定更新器要不要提权。"""
+    probe = os.path.join(path, ".write_probe")
+    try:
+        with open(probe, "w") as f:
+            f.write("x")
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
 
 
 # ---------------------------------------------------------------- 主流程

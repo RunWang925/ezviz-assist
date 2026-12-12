@@ -218,6 +218,17 @@ class Win32Window:
     def add_line(self, x, y, w):
         return self._mk("STATIC", "", x, y, w, 2, SS_ETCHEDHORZ)
 
+    def add_progress(self, x, y, w, h=10):
+        """进度条（comctl32 的 PROGRESS_CLASS，Win7 起系统自带，不需要额外运行库）。"""
+        return self._mk("msctls_progress32", "", x, y, w, h, 0)
+
+    def set_progress(self, hwnd, percent):
+        """0~100。安装解压时靠它告诉客户「还在动」，不然大文件展开像卡死。"""
+        if not hwnd:
+            return
+        PBM_SETPOS = 0x0402
+        user32.SendMessageW(hwnd, PBM_SETPOS, int(max(0, min(100, percent))), 0)
+
     def add_icon(self, ico_path, x, y, size=44):
         """窗口里画一个图标（左上角品牌位）。"""
         h = self._mk("STATIC", "", x, y, size, size, SS_ICON)

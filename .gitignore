@@ -11,6 +11,7 @@ update_failed.txt
 
 # ---- 打包产物 ----
 build/
+build_setup/
 dist/
 *.spec
 
