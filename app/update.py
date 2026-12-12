@@ -101,7 +101,16 @@ def _proxies() -> dict:
     「Internet 选项」代理**。客户机上常见的就是在系统设置里挂代理，环境变量
     是空的，于是更新会直连失败。这里补读注册表。
     """
-    env = {k: v for k, v in urllib.request.getproxies().items() if k in ("http", "https")}
+    raw = urllib.request.getproxies()
+    env = {}
+    for key in ("http", "https"):
+        val = str(raw.get(key) or "").strip()
+        # urllib 只认 http/https 代理。客户机挂 Clash / v2ray 时系统代理常写成
+        # socks5h://127.0.0.1:7891，直接塞给 ProxyHandler 会抛
+        # "ServicePointManager 不支持 socks5h" 一类的错，整个更新就废了。
+        # 这里过滤掉，退回直连（能连上就走直连，连不上至少报的是网络错误）。
+        if val.lower().startswith(("http://", "https://")):
+            env[key] = val
     if env:
         return env
     try:
@@ -133,12 +142,17 @@ def _proxies() -> dict:
     return {"http": "http://" + server, "https": "http://" + server}
 
 
-def _request(url, token="", timeout=20, method="GET"):
+def _request(url, token="", timeout=20, method="GET", headers=None):
     req = urllib.request.Request(url, method=method)
     req.add_header("User-Agent", UA)
     req.add_header("Accept", "application/json, application/octet-stream, */*")
+    # 断点续传必须禁用压缩：带 Content-Encoding: gzip 时 Content-Length 是压缩后
+    # 的长度，和 Range 的字节偏移对不上，续传会拼出一个坏包。
+    req.add_header("Accept-Encoding", "identity")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
+    for key, val in (headers or {}).items():
+        req.add_header(key, val)
 
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     local = host in ("localhost", "::1") or host.startswith("127.")
@@ -206,38 +220,114 @@ def fetch_manifest(url: str, token="", timeout=20) -> dict:
 
 # ---------------------------------------------------------------- 下载
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def download(url: str, dest: str, token="", progress=None, timeout=60,
-             sha256="", size_hint=0) -> str:
-    """下载到 dest，边下边回报进度。progress(已下载, 总大小)。"""
+             sha256="", size_hint=0, retries=8, log=None) -> str:
+    """断点续传下载，边下边回报进度。progress(已下载, 总大小)。
+
+    为什么必须续传：客户机走 GitHub Release，45~70MB 的包在低带宽线路上要下
+    十几到几十分钟，中途断流是常态。原来一次性 "wb" 写文件，断一次就从 0 开始，
+    客户永远下不完。这里先把字节写进 dest.part，断线后用 Range 从断点接着下。
+    每次重连都回到原始 URL 重新走一遍 302 —— GitHub 的签名直链一小时就过期，
+    缓存下来的地址续不上。
+    """
     os.makedirs(os.path.dirname(dest), exist_ok=True)
+    part = dest + ".part"
     total = size_hint or _read_head(url, token) or 0
+    last_err = None
 
-    digest = hashlib.sha256()
-    done = 0
-    last_report = 0.0
-    with _request(url, token, timeout) as r, open(dest, "wb") as f:
-        total = total or int(r.headers.get("Content-Length") or 0)
-        while True:
-            chunk = r.read(65536)
-            if not chunk:
-                break
-            f.write(chunk)
-            digest.update(chunk)
-            done += len(chunk)
-            now = time.time()
-            if progress and (now - last_report > 0.25):
-                last_report = now
-                progress(done, total)
+    for attempt in range(retries + 1):
+        done = os.path.getsize(part) if os.path.exists(part) else 0
+        if total and done >= total:
+            break
+        if done and not total:
+            # 不知道总大小，续传无从判断是否完整，宁可重下
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            done = 0
 
-    if progress:
-        progress(done, total or done)
+        start = done
+        try:
+            headers = {"Range": f"bytes={start}-"} if start else {}
+            resp = _request(url, token, timeout, headers=headers)
+            if start and getattr(resp, "status", 200) != 206:
+                # 服务器不认 Range（或签名直链换了目标），只能从头来
+                resp.close()
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                start = 0
+                resp = _request(url, token, timeout)
+
+            if not total:
+                clen = int(resp.headers.get("Content-Length") or 0)
+                total = start + clen if clen else 0
+
+            done = start
+            last_report = 0.0
+            with resp, open(part, "ab") as fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    now = time.time()
+                    if progress and (now - last_report > 0.25):
+                        last_report = now
+                        progress(done, total)
+
+            if progress:
+                progress(done, total or done)
+
+            got = os.path.getsize(part)
+            if total and got < total:
+                raise IOError(f"传输提前结束，只收到 {got}/{total} 字节")
+            break
+        except Exception as exc:  # 网络中断、超时、服务端 5xx 都走这里
+            last_err = exc
+            if log:
+                log(f"下载中断（第 {attempt + 1}/{retries + 1} 次），{_human_rate(done, total)}，准备续传：{exc}")
+            if attempt >= retries:
+                raise
+            time.sleep(min(2 + attempt * 2, 10))
 
     if sha256:
-        got = digest.hexdigest()
+        got = _sha256_file(part)
         if got.lower() != sha256.strip().lower():
-            raise ValueError(f"安装包校验失败（sha256 不符）\n期望 {sha256[:16]}…\n实际 {got[:16]}…")
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise ValueError(
+                f"安装包校验失败（sha256 不符）\n期望 {sha256[:16]}…\n实际 {got[:16]}…"
+            )
 
+    if os.path.exists(dest):
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+    os.replace(part, dest)
+    if total and last_err and log:
+        log(f"下载完成（期间重试过）：{total / 1048576:.1f} MB")
     return dest
+
+
+def _human_rate(done, total) -> str:
+    if total:
+        return f"{done / 1048576:.1f}/{total / 1048576:.1f} MB（{done * 100.0 / total:.0f}%）"
+    return f"已收 {done / 1048576:.1f} MB"
 
 
 # ---------------------------------------------------------------- 解压
@@ -377,19 +467,34 @@ def run_update(cfg, log, status=None, confirm=None, parent=None) -> tuple:
     if not url:
         return False, "还没有配置更新地址。\n请让管理员在设置里填写「更新清单地址」。"
 
+    # 备用清单源：客户机连 GitHub 常常又慢又断，配置里可以再挂一两个镜像的
+    # version.json，谁先答应用谁。update_url 排第一，失败才顺延。
+    sources = [url]
+    for extra in (cfg.get("update_mirrors") or []):
+        extra = str(extra or "").strip()
+        if extra and extra not in sources:
+            sources.append(extra)
+
     # 1) 取清单
     st("检查更新…")
-    log.info(f"{TAG} 读取清单 {url}")
-    try:
-        info = fetch_manifest(url, token)
-    except urllib.error.HTTPError as e:
-        msg = (f"读取更新清单失败：HTTP {e.code}\n"
-               f"{'（这个地址需要访问令牌，请在设置里填 update_token）' if e.code in (401, 403, 404) else url}")
-        log.warning(f"{TAG} {msg}")
-        return False, msg
-    except Exception as e:
-        log.warning(f"{TAG} 读取清单失败 {type(e).__name__}: {e}")
-        return False, f"连不上更新服务器，请检查网络。\n\n{type(e).__name__}: {e}"
+    info = None
+    last_msg = ""
+    for src in sources:
+        log.info(f"{TAG} 读取清单 {src}")
+        try:
+            info = fetch_manifest(src, token)
+            break
+        except urllib.error.HTTPError as e:
+            last_msg = (
+                f"读取更新清单失败：HTTP {e.code}\n"
+                f"{'（这个地址需要访问令牌，请在设置里填 update_token）' if e.code in (401, 403, 404) else src}"
+            )
+            log.warning(f"{TAG} {last_msg}")
+        except Exception as e:
+            last_msg = f"连不上更新服务器，请检查网络。\n\n{type(e).__name__}: {e}"
+            log.warning(f"{TAG} 读取清单失败 {src}：{type(e).__name__}: {e}")
+    if info is None:
+        return False, last_msg
 
     remote = info["version"]
     local = branding.VERSION
@@ -435,7 +540,7 @@ def run_update(cfg, log, status=None, confirm=None, parent=None) -> tuple:
     log.info(f"{TAG} 开始下载 {info['url']}（{human_size(info['size']) if info['size'] else '大小未知'}）")
     try:
         download(info["url"], zip_path, token, on_progress, sha256=info["sha256"],
-                 size_hint=info["size"])
+                 size_hint=info["size"], log=lambda m: log.warning(f"{TAG} {m}"))
     except Exception as e:
         log.warning(f"{TAG} 下载失败 {type(e).__name__}: {e}")
         return False, f"下载安装包失败，请检查网络后重试。\n\n{type(e).__name__}: {e}"

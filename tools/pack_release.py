@@ -12,6 +12,7 @@ zip 里必须排除 config.json —— 客户机上的账号密码是 DPAPI 绑�
 被这个空配置覆盖掉就全没了（更新器 robocopy 时也排除了，这里是双保险）。
 """
 import argparse
+import glob
 import hashlib
 import json
 import os
@@ -43,6 +44,15 @@ def main():
         return 1
 
     ver = branding.VERSION
+
+    # 剔除用不到的 opencv 视频编解码器：本程序只做 matchTemplate / 形态学 /
+    # connectedComponents，全程不碰 VideoCapture，这个 30MB 的 ffmpeg 后端
+    # 删掉不影响任何功能，却能让更新包小一大截（客户机下载时间直接减半）。
+    for pat in ("_internal/cv2/opencv_videoio_ffmpeg*.dll",):
+        for path in glob.glob(os.path.join(SRC, pat)):
+            saved = os.path.getsize(path) / 1048576
+            os.remove(path)
+            print(f"剔除      : {os.path.relpath(path, SRC)}（省 {saved:.1f} MB）")
     zip_name = f"ESEzvizAssist-{ver}.zip"
     zip_path = os.path.join(DIST, zip_name)
 

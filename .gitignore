@@ -14,6 +14,10 @@ build/
 dist/
 *.spec
 
+# ---- 本地测试 ----
+# 升级实测用的旧版本程序副本（上百 MB 的二进制，绝不进库）
+_updtest/
+
 # ---- Python ----
 __pycache__/
 *.py[cod]

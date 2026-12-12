@@ -117,6 +117,11 @@ DEFAULT = {
     # 仓库是私有、或地址需要鉴权时，填一个**只读**令牌（fine-grained PAT，仅 Contents: Read）。
     # 公开地址留空。令牌存在 config.json 里是明文，别用有写权限的令牌。
     "update_token": "",
+    # 备用清单源：客户机连 GitHub 常常又慢又断（实测 33KB/s，57MB 要下半小时），
+    # 可以在这里挂一两个国内镜像的 version.json 完整地址，程序按 update_url →
+    # 这里的顺序依次尝试，第一个能读出清单的就用它来下载。
+    # 例：["https://your-oss.oss-cn-hangzhou.aliyuncs.com/ezviz/version.json"]
+    "update_mirrors": [],
 }
 
 
