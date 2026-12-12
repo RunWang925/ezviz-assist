@@ -63,6 +63,11 @@ def shot(tag, log):
         return ""
 
 
+def _status(log, tag):
+    """login / navigate 的第三个参数是进度回调，不是 logger。"""
+    return lambda msg: log.info(f"[{tag}] {msg}")
+
+
 def run_round(cfg, esc, log, idx, do_video, restart):
     rec = {
         "round": idx,
@@ -98,7 +103,7 @@ def run_round(cfg, esc, log, idx, do_video, restart):
             log.info("启动后直接是主界面（客户端自己记住了登录态）")
         else:
             t = time.time()
-            ok = login.login(cfg, esc, log)
+            ok = login.login(cfg, esc, _status(log, "login"))
             mark("login", t)
             if not ok:
                 raise RuntimeError("login() 返回 False（未进主界面）")
@@ -108,11 +113,11 @@ def run_round(cfg, esc, log, idx, do_video, restart):
 
         if do_video:
             t = time.time()
-            navigate.enter_video_page(cfg, esc, log)
+            navigate.enter_video_page(cfg, esc, _status(log, "video"))
             mark("enter_video", t)
 
             t = time.time()
-            ok = navigate.ensure_devices_loaded(cfg, esc, log)
+            ok = navigate.ensure_devices_loaded(cfg, esc, _status(log, "dev"))
             mark("devices", t)
             if not ok:
                 raise RuntimeError("设备列表始终没刷出来")

@@ -159,7 +159,7 @@ class SetupDialog:
             self.w.set_text(self.e_exe, buf.value.replace("/", "\\"))
 
     def _open_logs(self):
-        d = Path(__file__).resolve().parent.parent / "logs"
+        d = Path(branding.data_dir()) / "logs"
         d.mkdir(parents=True, exist_ok=True)
         os.startfile(str(d))
 

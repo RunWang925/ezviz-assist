@@ -34,7 +34,7 @@ from app.config import Config          # noqa: E402
 from app.logger import get_logger      # noqa: E402
 from app.ui_setup import SetupDialog, open_setup   # noqa: E402
 
-CONFIG_PATH = os.path.join(BASE, "config.json")
+CONFIG_PATH = os.path.join(branding.data_dir(), "config.json")
 TPL_DIR = os.path.join(BASE, "tpl")
 
 # 提示条第 1 行固定不变：客户一眼就知道是哪个程序在动
@@ -114,7 +114,7 @@ def hide_console():
 #   3. 播两声下行提示音，把不在屏幕前的人也提醒到；
 #   4. 常驻 error_toast_linger 秒（默认 120）再退出，期间再按 ESC 可以提前结束。
 
-SHOT_DIR = os.path.join(BASE, "logs", "shots")
+SHOT_DIR = os.path.join(branding.data_dir(), "logs", "shots")
 ERROR_HINT = "点右上角 × 关闭本提示 · 详细日志 logs\\assist.log"
 
 
@@ -291,8 +291,8 @@ def main() -> int:
             rc = 0
             break
 
-        except (login.LoginRejected, login.NetworkUnavailable, patrol.PatrolError,
-                navigate.PageError, launcher.LaunchError) as e:
+        except (login.LoginRejected, login.NetworkUnavailable, login.LoginThrottled,
+                patrol.PatrolError, navigate.PageError, launcher.LaunchError) as e:
             hid.release_all()
             hid.park_cursor()
             log.error(f"{type(e).__name__}: {e}")

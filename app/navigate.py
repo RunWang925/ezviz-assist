@@ -37,6 +37,7 @@ _TPL_RUNNING = None   # 轮巡进行中的「|| 暂停  ■ 结束」那一行
 _TPL_REFRESH = None   # 左栏「铺满」右边那个刷新小按钮
 _TPL_NODEV = None     # 设备列表为空时的「组织下无设备」占位图标
 _TPL_VTAB = None      # 顶部的「视频监控 ✕」标签页
+_TPL_RELOAD = None    # 「服务器开小差了~」错误页上的「重新加载」按钮
 
 CARD_THRESHOLD = 0.80
 PATROL_THRESHOLD = 0.80
@@ -44,6 +45,7 @@ RUNNING_THRESHOLD = 0.75
 REFRESH_THRESHOLD = 0.80
 NODEV_THRESHOLD = 0.80
 VTAB_THRESHOLD = 0.85
+RELOAD_THRESHOLD = 0.85   # 错误页实测 1.0000，正常页 0 命中，留 0.85 余量
 
 # 「视频监控」标签只在窗口顶部这条里
 VTAB_SEARCH_PX = (150, 20, 600, 110)
@@ -75,7 +77,7 @@ class PageError(RuntimeError):
 
 
 def init(tpl_dir):
-    global TPL_DIR, _TPL_CARD, _TPL_PATROL, _TPL_RUNNING, _TPL_REFRESH, _TPL_NODEV, _TPL_VTAB
+    global TPL_DIR, _TPL_CARD, _TPL_PATROL, _TPL_RUNNING, _TPL_REFRESH, _TPL_NODEV, _TPL_VTAB, _TPL_RELOAD
     TPL_DIR = str(tpl_dir)
     _TPL_CARD = vision.load_tpl(f"{TPL_DIR}/video_card.png")
     _TPL_PATROL = vision.load_tpl(f"{TPL_DIR}/patrol_icon.png")
@@ -83,6 +85,7 @@ def init(tpl_dir):
     _TPL_REFRESH = vision.load_tpl(f"{TPL_DIR}/refresh_btn.png")
     _TPL_NODEV = vision.load_tpl(f"{TPL_DIR}/no_device.png")
     _TPL_VTAB = vision.load_tpl(f"{TPL_DIR}/video_tab.png")
+    _TPL_RELOAD = vision.load_tpl(f"{TPL_DIR}/reload_btn.png")
 
 
 def _main_win():
@@ -162,6 +165,48 @@ def patrol_running(rect=None) -> bool:
     return vision.match_one(sub, _TPL_RUNNING, RUNNING_THRESHOLD) is not None
 
 
+def _find_reload(rect=None):
+    """找「服务器开小差了~ + 重新加载」错误页，返回按钮中心或 None。"""
+    if _TPL_RELOAD is None:
+        return None
+    if rect is None:
+        rect, _ = _main_win()
+        if not rect:
+            return None
+    l, t, r, b = rect
+    img = vision.grab_screen()
+    sub = img[max(0, t):max(0, b), max(0, l):max(0, r)]
+    if sub.size == 0:
+        return None
+    hit = vision.match_one(sub, _TPL_RELOAD, RELOAD_THRESHOLD)
+    if not hit:
+        return None
+    x, y, sc = hit
+    return (l + x + _TPL_RELOAD.shape[1] // 2, t + y + _TPL_RELOAD.shape[0] // 2, sc)
+
+
+def recover_error_page(esc=None, log=None, status=None) -> bool:
+    """页面拉取失败时（「服务器开小差了~」+「重新加载」）点一下重新加载。
+
+    必须单独处理这张页：它会把整个工作台顶掉，卡片区根本不存在。
+    原逻辑会当成「没找到视频监控入口」，连试 3 轮后报「请确认有视频监控权限」，
+    方向完全错 —— 2026-12-12 压测第 10 轮就是这么失败的（服务端偶发 500）。
+    """
+    esc = esc or escmod.get()
+    log = log or get_logger()
+    got = _find_reload()
+    if not got:
+        return False
+    cx, cy, sc = got
+    log.warning(f"页面加载失败（服务器开小差了）→ 点「重新加载」({cx},{cy}) score={sc:.3f}")
+    if status:
+        status("页面加载失败，正在重新加载")
+    hid.click(cx, cy, after=0.6)
+    hid.park_cursor()
+    esc.sleep(2.2)      # 重新加载要再走一次网络请求
+    return True
+
+
 def page_state() -> str:
     """当前页面处于哪一种状态，供总流程决定要不要重走一遍。
 
@@ -220,20 +265,44 @@ def enter_video_page(cfg, esc=None, status=None, timeout=None) -> bool:
         log.info(f"已经在视频监控区域（状态={st}），跳过导航")
         return True
 
+    # 工作台整页加载失败时先点「重新加载」，不然下面的卡片匹配必然全空
+    reload_used = 0
+    for _ in range(2):
+        if not recover_error_page(esc, log, status):
+            break
+        reload_used += 1
+        esc.check()
+        if page_state() in ("video", "running", "fullscreen"):
+            return True
+
     for round_no in range(1, 4):
         esc.check()
         rect, hwnd = _main_win()
         winapi.focus_window(hwnd)
         esc.sleep(0.4)
 
-        card = _find_card(rect)
-        if not card:
-            log.warning(f"第 {round_no} 轮：没找到「视频监控」卡片，等 1.2s 再找")
-            esc.sleep(1.2)
+        # 工作台首帧常常还没渲染完。原来固定 sleep 1.2s 再找，压测 10 轮里 9 轮
+        # 第一次都匹配不到，等于每轮白等 1.2 秒。改成 0.35s 一轮、最多 3s，
+        # 一出来立刻点。
+        card = None
+        t_card = time.time()
+        while time.time() - t_card < 3.0:
+            esc.check()
+            card = _find_card(rect)
+            if card:
+                break
             # 有可能其实已经进了视频页，只是上一帧没渲染完
             if page_state() in ("video", "running", "fullscreen"):
-                log.info("复查发现已进入视频监控区域")
+                log.info("等卡片期间发现已进入视频监控区域")
                 return True
+            esc.sleep(0.35)
+
+        if not card:
+            log.warning(f"第 {round_no} 轮：3s 内没找到「视频监控」卡片")
+            # 先排除「页面整个加载失败」这一种：错误页上压根没有卡片区，
+            # 直接 continue 会白跑完 3 轮，最后报一个完全不对的权限错误
+            if reload_used < 3 and recover_error_page(esc, log, status):
+                reload_used += 1
             continue
 
         cx, cy, sc = card

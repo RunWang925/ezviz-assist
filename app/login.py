@@ -15,8 +15,10 @@
 
 为什么不用"读文字"判断有没有内容：
   客户端是 Qt WebEngine 自绘，输入框没有任何可读控件树，UIA / WM_GETTEXT 全拿不到。
-  只能看像素。真实字符是深色（min RGB < 100），占位提示是浅灰（约 150~190），
-  暗像素计数就能区分，比 OCR 快且不受字体渲染影响。
+  只能看像素。2026-12-12 实测（见 BOX 注释里的表格）：内容在**聚焦**时约 #4x 深色，
+  **失焦后会被渲染成 #9x 浅灰**，跟占位提示几乎同色，所以不能用"暗像素"当判据，
+  必须用 215 的浅阈值把浅灰一起数进来，再用 80 像素当下界。
+  （早期版本用 100 阈值，导致"明明填好了却判成空框"，每轮白重填一次。）
 
 登录结果判定：
   主窗口出现 或 登录窗消失 → 成功；12 秒后登录窗还在 → 失败。
@@ -31,7 +33,10 @@
   网络能不能到萤石服务器是可以客观测出来的，而界面上的红字我们读不到（自绘）。
   探测走多路：DNS 解析 + TCP 443 直连，任一成功即判"网络通"。
 """
+import json
+import os
 import socket
+import sys
 import threading
 import time
 
@@ -54,14 +59,23 @@ REL = {
 }
 
 # 判定用的相对矩形 (x, y, w, h)
+# 只框「文字本身」：左侧人形/锁图标（x≈40..51）、右侧下拉箭头都不进框，
+# 否则图标本身就有几十个暗像素，空框也会被数成"有内容"。
 BOX = {
-    "account":  (30, 199, 262, 34),
-    "password": (30, 261, 262, 34),
+    "account":  (62, 198, 196, 28),
+    "password": (62, 264, 188, 26),
     "remember": (31, 324, 22, 22),
 }
 
-ACC_MIN_DARK = 25
-PWD_MIN_DARK = 20
+# 2026-12-12 实测（320x502 登录窗，像素计数）：
+#              空框    已填(聚焦)  已填(失焦)
+#   账号         20       555         338
+#   密码          0       405         333
+# 关键：**失焦时客户端把内容渲染成浅灰 (#9x)**，用「暗像素<100」数不到内容，
+# 之前就是被这一点骗了 —— 明明填好了却判成空框，于是每轮都白重填一次。
+# 所以阈值必须放宽到 215（能数到浅灰），再用 80 作「有内容」的下界，余量 4 倍以上。
+PIX_THR = 215
+PIX_MIN_TEXT = 80
 REMEMBER_CHECKED_RATIO = 0.10   # 蓝占比低于此值判为未勾
 
 
@@ -71,6 +85,71 @@ class LoginRejected(RuntimeError):
 
 class NetworkUnavailable(RuntimeError):
     """网络不可达，重试次数用尽。需要用户自行处理网络。"""
+
+
+class LoginThrottled(RuntimeError):
+    """短时间内登录次数超限，主动停手防锁号。"""
+
+
+# ---------------- 登录频率护栏 ----------------
+# 2026-12-12：连续 21 次「杀客户端 → 冷启动 → 登录」之后，服务端开始返回
+# 「服务器开小差了~」，怀疑是登录频控。客户机上如果界面持续异常，L2/L3 那套
+# 重启重试会在几分钟内反复登录，真把客户账号锁掉的代价比「多等一会」大得多。
+# 所以这里做一道硬闸：默认 10 分钟内最多 3 次登录，超了直接抛 LoginThrottled，
+# 由主流程挂常驻提示条等人处理，绝不自动再来。
+
+RATE_WINDOW_SEC = 600
+RATE_FILE = "login_rate.json"
+
+
+def _base_dir():
+    from .branding import data_dir
+    return data_dir()
+
+
+def _rate_path():
+    return os.path.join(_base_dir(), "logs", RATE_FILE)
+
+
+def _load_attempts():
+    try:
+        with open(_rate_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        return [float(x) for x in data
+                if isinstance(x, (int, float)) and now - float(x) < RATE_WINDOW_SEC]
+    except Exception:
+        return []
+
+
+def _save_attempts(ts):
+    try:
+        path = _rate_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(ts, f)
+    except Exception:
+        pass
+
+
+def check_login_rate(cfg, log=None):
+    """登录前调用：超限抛 LoginThrottled，未超限则登记本次。limit<=0 关闭护栏。"""
+    limit = int(cfg.get("login_max_per_10min", 3) or 0)
+    if limit <= 0:
+        return
+    ts = _load_attempts()
+    if len(ts) >= limit:
+        wait = max(1, int((RATE_WINDOW_SEC - (time.time() - min(ts))) // 60) + 1)
+        if log:
+            log.warning(f"10 分钟内已登录 {len(ts)} 次（上限 {limit}），暂停自动登录")
+        raise LoginThrottled(
+            f"短时间内登录了 {len(ts)} 次，为防账号被风控已暂停自动登录。"
+            f"大约 {wait} 分钟后会自动恢复；期间可手动打开萤石云客户端确认状态。"
+        )
+    ts.append(time.time())
+    _save_attempts(ts)
+    if log:
+        log.info(f"登录频率检查通过（近 10 分钟第 {len(ts)}/{limit} 次）")
 
 
 # ---------------- 网络探测 ----------------
@@ -141,21 +220,45 @@ def refresh_login_window():
     return rect, hwnd
 
 
+def text_pixels(rect, name) -> int:
+    """框内「像文字」的像素数：浅灰占位/内容都算在内（阈值 215）。"""
+    reg = vision.crop(vision.grab_screen(), _relrect2abs(rect, BOX[name]))
+    if reg.size == 0:
+        return 0
+    return int((reg.min(axis=2) < PIX_THR).sum())
+
+
+def field_filled(rect, name) -> bool:
+    return text_pixels(rect, name) >= PIX_MIN_TEXT
+
+
 def probe_fields(rect, tag=""):
-    """读屏判断账号框 / 密码框 / 记住密码 三个状态。"""
+    """读屏判断账号框 / 密码框 / 记住密码 三个状态（仅用于日志与复检）。"""
     img = vision.grab_screen()
     acc_reg = vision.crop(img, _relrect2abs(rect, BOX["account"]))
     pwd_reg = vision.crop(img, _relrect2abs(rect, BOX["password"]))
     rem_reg = vision.crop(img, _relrect2abs(rect, BOX["remember"]))
-    acc_has, acc_n = vision.input_has_text(acc_reg, min_dark=ACC_MIN_DARK)
-    pwd_has, pwd_n = vision.input_has_text(pwd_reg, min_dark=PWD_MIN_DARK)
+    acc_n = int((acc_reg.min(axis=2) < PIX_THR).sum()) if acc_reg.size else 0
+    pwd_n = int((pwd_reg.min(axis=2) < PIX_THR).sum()) if pwd_reg.size else 0
     rem_ratio = vision.blue_ratio(rem_reg)
     return {
-        "acc_has": acc_has, "acc_dark": acc_n,
-        "pwd_has": pwd_has, "pwd_dark": pwd_n,
+        "acc_has": acc_n >= PIX_MIN_TEXT, "acc_dark": acc_n,
+        "pwd_has": pwd_n >= PIX_MIN_TEXT, "pwd_dark": pwd_n,
         "remember": rem_ratio,
         "remember_checked": rem_ratio >= REMEMBER_CHECKED_RATIO,
     }
+
+
+def snap(tag: str) -> str:
+    """失败现场截图。客户机上门时只能靠这张图判断卡在哪一步。"""
+    try:
+        folder = os.path.join(_base_dir(), "logs", "shots")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, f"{tag}.png")
+        vision.save_debug(vision.grab_screen(), path)
+        return path
+    except Exception:
+        return ""
 
 
 def dump_probe(rect, out_path):
@@ -172,24 +275,45 @@ def dump_probe(rect, out_path):
 
 # ---------------- 动作 ----------------
 
+def _paste_into(rect, rel, text, esc, tag):
+    hid.click(*_rel2abs(rect, rel))
+    esc.sleep(0.18)
+    hid.select_all_and_clear()
+    if not hid.paste_text(text):
+        raise RuntimeError(f"{tag}粘贴失败（剪贴板不可用）")
+    esc.sleep(0.22)
+
+
 def _fill_credentials(cfg, rect, hwnd, esc, log):
+    """账号、密码各填一次；只有像素证据说「还是空的」才对**那一格**补填一次。
+
+    2026-12-12 修正：之前用「暗像素 < 100」当判据，而客户端在输入框**失焦**后
+    会把内容渲染成浅灰（min ≈ 155），于是明明填好了也判成空框，每轮都白重填一遍
+    —— 用户看到的就是「账号密码输两次」。现在判据放宽到 215，一次填完即通过。
+    """
     log.info(f"填写账号密码（账号尾号 {cfg.account[-4:]}）")
     winapi.focus_window(hwnd)
-    esc.sleep(0.20)
-
-    hid.click(*_rel2abs(rect, REL["account"]))
-    esc.sleep(0.20)
-    hid.select_all_and_clear()
-    if not hid.paste_text(cfg.account):
-        raise RuntimeError("账号粘贴失败（剪贴板不可用）")
     esc.sleep(0.25)
 
-    hid.click(*_rel2abs(rect, REL["password"]))
-    esc.sleep(0.20)
-    hid.select_all_and_clear()
-    if not hid.paste_text(cfg.password):
-        raise RuntimeError("密码粘贴失败（剪贴板不可用）")
-    esc.sleep(0.25)
+    for name, rel, text, tag in (
+        ("account", REL["account"], cfg.account, "账号"),
+        ("password", REL["password"], cfg.password, "密码"),
+    ):
+        _paste_into(rect, rel, text, esc, tag)
+        n = text_pixels(rect, name)
+        if n >= PIX_MIN_TEXT:
+            log.info(f"{tag}已填入（像素 {n}）")
+            continue
+
+        log.warning(f"{tag}框像素只有 {n}，看起来没落字 → 对这一格补填一次")
+        _paste_into(rect, rel, text, esc, tag)
+        n2 = text_pixels(rect, name)
+        log.info(f"{tag}补填后像素 {n2}")
+        if n2 < 30:
+            raise RuntimeError(
+                f"{tag}输入失败：连续两次粘贴后输入框仍为空。"
+                "可能是剪贴板被占用或客户端未接受键盘输入，请重试或手动确认。"
+            )
 
     _ensure_remember(rect, esc, log)
     hid.park_cursor()
@@ -293,6 +417,8 @@ def login(cfg, esc=None, status=None) -> bool:
         return True
 
     log.info(f"登录窗已就位 rect={rect}")
+    # 防锁号硬闸：超限直接抛 LoginThrottled，连填表都不做
+    check_login_rate(cfg, log)
     winapi.focus_window(hwnd)
     esc.sleep(0.30)
 
@@ -305,8 +431,8 @@ def login(cfg, esc=None, status=None) -> bool:
 
     st = probe_fields(rect)
     log.info(
-        f"字段探测（仅供排查，不参与判断）：账号暗像素={st['acc_dark']} "
-        f"密码暗像素={st['pwd_dark']} 记住密码={st['remember']:.3f}"
+        f"字段探测（仅供排查，不参与判断）：账号像素={st['acc_dark']} "
+        f"密码像素={st['pwd_dark']} 记住密码={st['remember']:.3f}"
     )
 
     # 用户 2026-12-12 定的规则：不判断"是否已经保存了账号密码"，每次一律重填。
@@ -324,6 +450,8 @@ def login(cfg, esc=None, status=None) -> bool:
 
     if _wait_login_result(cfg, esc, log, timeout=12.0):
         return True
+
+    log.warning(f"首次登录失败，现场截图 {snap('login_fail_1')}")
 
     # ===== 第一次失败，开始分类 =====
     got = _reacquire(cfg, esc, log, status)

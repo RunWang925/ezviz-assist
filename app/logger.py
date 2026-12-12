@@ -12,7 +12,11 @@ def get_logger(name="ezviz", log_dir=None):
     if _LOGGER is not None:
         return _LOGGER
 
-    log_dir = log_dir or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs")
+    if log_dir is None:
+        # 打包后落在 exe 旁边（不是 _internal 里），客户点「查看日志」才找得到，
+        # 升级覆盖 _internal 时也不会把日志冲掉。
+        from .branding import data_dir
+        log_dir = os.path.join(data_dir(), "logs")
     os.makedirs(log_dir, exist_ok=True)
 
     logger = logging.getLogger(name)

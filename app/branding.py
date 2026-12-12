@@ -8,7 +8,7 @@ import os
 import sys
 
 APP_NAME = "萤石云商业居自动助手"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 SUBTITLE = f"v{VERSION} · 基准 1920×1080 · 客户端 2.9.2.64177"
 
 
@@ -16,6 +16,19 @@ def base_dir() -> str:
     """资源根目录（源码运行 = 项目根，打包后 = _MEIPASS）。"""
     if getattr(sys, "frozen", False):
         return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def data_dir() -> str:
+    """可写数据的根目录：logs / config.json 都放这儿。
+
+    打包后必须落在 **exe 所在目录**，不能跟着 _MEIPASS 走：
+    _MEIPASS 是 _internal 子目录，客户根本找不到；而且升级时 _internal
+    会被整目录覆盖，日志正好会被冲掉。放 exe 旁边，客户双击「查看日志」
+    一眼就能看到，升级也只会保留、不会丢。
+    """
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 

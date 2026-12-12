@@ -151,20 +151,59 @@ def _is_client_pid(hwnd) -> bool:
         return False
 
 
+def _same_owner(win_a, win_b) -> bool:
+    """两个窗口是否属于同一个进程（Qt 客户端有多个顶层 hwnd）。"""
+    if not win_a or not win_b:
+        return False
+    if win_a == win_b:
+        return True
+    try:
+        return win32process.GetWindowThreadProcessId(win_a)[1] == \
+            win32process.GetWindowThreadProcessId(win_b)[1]
+    except Exception:
+        return False
+
+
 def focus_window(hwnd) -> bool:
+    """把窗口切到最前面。
+
+    判定必须放宽到「同进程的窗口在前台」：实测每轮登录后都会连报 3 次
+    「切前台没成功」，其实客户端早就在最前面了 —— GetForegroundWindow()
+    返回的是 Qt 的另一个顶层 hwnd（输入法候选、浮层之类），严格相等永远
+    不成立。假失败本身无害，但会白等 1.8 秒，而且真失败时又被淹没在噪声里。
+    """
     if not hwnd or not win32gui.IsWindow(hwnd):
         return False
-    # 先按一下 Alt 解除前台锁，否则 SetForegroundWindow 常被系统拒绝
-    win32api.keybd_event(win32con.VK_MENU, 0, 0, 0)
-    win32api.keybd_event(win32con.VK_MENU, 0, win32con.KEYEVENTF_KEYUP, 0)
+    if _same_owner(win32gui.GetForegroundWindow(), hwnd):
+        return True
+
     try:
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-        win32gui.SetForegroundWindow(hwnd)
     except Exception:
         pass
-    time.sleep(0.1)
-    return win32gui.GetForegroundWindow() == hwnd
+
+    fg = win32gui.GetForegroundWindow()
+    try:
+        if fg:
+            # 前台锁：把自己的输入队列挂到当前前台线程，SetForegroundWindow 才生效
+            fg_tid = win32process.GetWindowThreadProcessId(fg)[0]
+            cur_tid = win32api.GetCurrentThreadId()
+            if fg_tid and fg_tid != cur_tid:
+                win32process.AttachThreadInput(fg_tid, cur_tid, True)
+                try:
+                    win32gui.SetForegroundWindow(hwnd)
+                finally:
+                    win32process.AttachThreadInput(fg_tid, cur_tid, False)
+            else:
+                win32gui.SetForegroundWindow(hwnd)
+        else:
+            win32gui.SetForegroundWindow(hwnd)
+    except Exception:
+        pass
+
+    time.sleep(0.12)
+    return _same_owner(win32gui.GetForegroundWindow(), hwnd)
 
 
 def window_rect(hwnd):
