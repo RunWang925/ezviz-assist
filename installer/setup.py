@@ -200,31 +200,29 @@ class Installer:
         self._set_progress(78, "正在登记卸载信息…")
         core.write_uninstall(target, VERSION)
 
-        way = ""
+        auto_note, auto_ok = "未勾选", True
         if self.w.is_checked(self.c_auto):
             self._set_progress(82, "正在设置开机自动启动…")
-            way, info = core.enable_autostart(target)
-            print(f"  开机自启：{way} · {info}")
+            auto_note, auto_ok = setup_autostart(target)
 
         self._set_progress(86, "正在验证运行环境…")
         ok, summary = run_selftest(target)
 
-        self._set_progress(100, "完成" if ok else "安装完成，但环境检查未通过")
+        self._set_progress(100, "完成" if (ok and auto_ok) else "安装完成，但有需要留意的项")
         self._done = True
         self._installing = False
 
-        self._show_result(target, ok, summary, way)
+        self._show_result(target, ok and auto_ok, summary, auto_note)
 
-    def _show_result(self, target, ok, summary, way):
+    def _show_result(self, target, ok, summary, auto_note):
         exe = os.path.join(target, f"{core.APP_ID}.exe")
         lines = [f"安装完成，位置：\n{target}", ""]
-        if way:
-            lines.append(f"开机自启：{way}")
+        lines.append(f"开机自启：{auto_note}")
         lines.append("")
         if ok:
             lines.append("环境自检：全部通过")
         else:
-            lines.append("环境自检发现问题：")
+            lines.append("需要留意：")
             lines += summary[:8]
             lines.append("")
             lines.append("请把上面内容发给技术支持。")
@@ -267,6 +265,25 @@ def payload_path():
         if zips:
             return os.path.join(cand, zips[0])
         raise
+
+
+def setup_autostart(install_dir):
+    """建开机自启并**当场校验**。返回 (展示文案, 是否可用)。
+
+    为什么必须校验：1.0.3 里 `schtasks /Create` 返回 0、任务文件也生成了，
+    但 <Command> 写成了 `"C:\\...\\x.exe" --auto`，登录触发时 0x80070002，
+    客户看到的是「装完重启没反应」。只信返回码就会重演这个事故。
+    """
+    way, info = core.enable_autostart(install_dir)
+    exe = os.path.join(install_dir, f"{core.APP_ID}.exe")
+    ok, kind, detail = core.autostart_state(exe)
+    print(f"  开机自启：{way} · {info} · 校验={'通过' if ok else ('无法校验' if ok is None else '未通过 ' + detail)}")
+    if ok is None:
+        return "已设置（本机无法当场校验，重启后生效）", True
+    if not ok:
+        return f"设置失败（{detail}），请联系技术支持", False
+    label = "计划任务（登录后 8 秒启动）" if kind == "task" else "注册表启动项（开机即启动）"
+    return f"{label} · 已校验", True
 
 
 def run_selftest(install_dir):
@@ -373,15 +390,16 @@ def silent_install(install_dir, do_autostart=True, do_shortcut=True):
         core.write_uninstall(target, VERSION)
         say("卸载信息已登记")
 
+        auto_ok = True
         if do_autostart:
-            way, info = core.enable_autostart(target)
-            say(f"开机自启：{way} {info}")
+            note, auto_ok = setup_autostart(target)
+            say(f"开机自启：{note}")
 
         ok, detail = run_selftest(target)
         say("环境自检：" + ("通过" if ok else "未通过"))
         for ln in detail:
             say("  " + ln)
-        return 0 if ok else 1
+        return 0 if (ok and auto_ok) else 1
     except Exception as e:
         import traceback
         say("安装失败：" + str(e))

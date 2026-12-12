@@ -17,6 +17,7 @@
 import ctypes
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import winreg
@@ -434,14 +435,23 @@ def remove_uninstall():
 
 # ---------------------------------------------------------------- 开机自启
 
+_TASK_NS = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+
+# 踩过的坑（1.0.3，客户机装完不自启，任务结果 0x80070002 = 系统找不到指定的文件）：
+# <Command> 里绝不能带引号、也不能把命令行参数写进去 —— 任务计划程序把整个
+# 字符串当成一个可执行文件路径去找，于是把 `"C:\Program Files\...\x.exe" --auto`
+# 当作文件名，永远找不到文件。正确写法是 Command 只放裸路径（路径有空格不用
+# 引号，XML 元素值本来就是整体），参数放 <Arguments>。
 TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>{desc}</Description>
+    <URI>\\{task}</URI>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>
       <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
       <Delay>PT{delay}S</Delay>
     </LogonTrigger>
   </Triggers>
@@ -479,7 +489,8 @@ TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{command}</Command>
+      <Command>{exe}</Command>
+      <Arguments>{args}</Arguments>
       <WorkingDirectory>{workdir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -488,17 +499,187 @@ TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 
 
 def _current_user():
-    dom = os.environ.get("USERDOMAIN", "")
+    dom = os.environ.get("USERDOMAIN") or os.environ.get("COMPUTERNAME", "")
     usr = os.environ.get("USERNAME", "")
     return f"{dom}\\{usr}" if dom else usr
 
 
+def _task_file() -> str:
+    root = os.environ.get("SystemRoot") or r"C:\Windows"
+    return os.path.join(root, "System32", "Tasks", TASK_NAME)
+
+
+def _task_file_xml() -> bytes:
+    """磁盘上的任务定义（C:\\Windows\\System32\\Tasks\\<名字>），读不到返回空。"""
+    try:
+        with open(_task_file(), "rb") as f:
+            return f.read()
+    except OSError:
+        return b""
+
+
+def _task_api_xml() -> bytes:
+    """通过任务计划程序的查询接口拿任务定义。
+
+    为什么不能只读文件：任务定义有时只存在于服务的缓存里（比如刚刚用 API
+    注册、或者文件被手工删过），磁盘上反而没有。多一条路，少一次误判。
+    """
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"],
+                           capture_output=True, timeout=20, creationflags=0x08000000)
+        if r.returncode == 0 and r.stdout:
+            return r.stdout
+    except Exception:
+        pass
+    return b""
+
+
+def _parse_task_xml(data: bytes):
+    """把任务定义解析成 Element，解析不了返回 None。
+
+    编码不做假设：schtasks 输出可能带 BOM、可能是 UTF-16、也可能已被转成本地
+    代码页。逐个试，去 XML 声明再解析，避免 "encoding declaration" 直接报错。
+    """
+    if not data:
+        return None
+    import xml.etree.ElementTree as ET
+    try:
+        return ET.fromstring(data)
+    except Exception:
+        pass
+    for enc in ("utf-16", "utf-8-sig", "gbk"):
+        try:
+            s = data.decode(enc, errors="ignore")
+        except Exception:
+            continue
+        if s.startswith("<?xml"):
+            i = s.find("?>")
+            if i > 0:
+                s = s[i + 2:]
+        try:
+            return ET.fromstring(s.strip())
+        except Exception:
+            continue
+    return None
+
+
+def _task_root():
+    """(Element|None, 是否有任务定义可读)。"""
+    data = _task_file_xml()
+    root = _parse_task_xml(data)
+    if root is not None:
+        return root, True
+    data = _task_api_xml()
+    root = _parse_task_xml(data)
+    if root is not None:
+        return root, True
+    return None, bool(data)
+
+
+def _cmd_target(cmd: str) -> str:
+    """从 Command 值里取出可执行文件路径。
+
+    老版本（1.0.3 及以前）把 `"C:\\...\\x.exe" --auto` 整串塞进 Command，这里
+    按 .exe 截断，好让校验能识别出「这条任务是坏的」而不是误判成正常。
+    """
+    s = (cmd or "").strip()
+    if s.startswith('"'):
+        end = s.find('"', 1)
+        return s[1:end] if end > 0 else s.strip('"')
+    low = s.lower()
+    i = low.find(".exe")
+    return s[:i + 4] if i >= 0 else s
+
+
+def task_state(exe: str = ""):
+    """判断任务能不能把程序拉起来。返回 (ok, detail)，ok 可以是 None。
+
+    三种结论，缺一不可：
+      True  —— 任务里的 exe 存在、是我们自己的、带 --auto；
+      False —— 读到了定义但确实是坏的（1.0.3 的 Command 写错、指向别的程序）；
+      None  —— 拿不到任务定义，**不知道**。这种情况绝不能当「坏」去修：无权限
+               读任务时反复重建，会在每次启动都往注册表里塞一条 Run 项。
+
+    只信 `schtasks /Create` 的返回码是不够的：1.0.3 就是返回码 0、任务也建出来了，
+    但 Command 写错，登录时触发直接 0x80070002，客户看到的就是「不自启」。
+    """
+    root, readable = _task_root()
+    if root is None:
+        return (False, "任务定义无法解析") if readable else (None, "读不到任务定义")
+
+    enabled = (root.findtext(f"{_TASK_NS}Settings/{_TASK_NS}Enabled") or "true").strip()
+    if enabled.lower() == "false":
+        return False, "开机自启任务被禁用"
+
+    cmd = (root.findtext(f".//{_TASK_NS}Command") or "").strip()
+    args = (root.findtext(f".//{_TASK_NS}Arguments") or "").strip()
+    # 1.0.3 的坏任务：整个 `"C:\...\x.exe" --auto` 塞进了 Command。任务计划
+    # 程序据此找不到文件（0x80070002）。裸路径的合法形态只有一种：以 .exe 结尾。
+    if '"' in cmd or not cmd.lower().endswith(".exe"):
+        return False, f"任务命令格式错误：{cmd[:90]}"
+    target = _cmd_target(cmd)
+    if not target or not os.path.isfile(target):
+        return False, f"任务指向的文件不存在：{target or cmd}"
+    if exe and os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(exe)):
+        return False, f"任务指向别的程序：{target}"
+    if "--auto" not in args.lower():
+        return False, "任务没带 --auto 参数（启动后会弹主窗口）"
+    return True, f"计划任务 → {target} --auto"
+
+
+def _run_value(root, sub) -> str:
+    try:
+        with winreg.OpenKey(root, sub) as k:
+            v, _ = winreg.QueryValueEx(k, APP_ID)
+            return v if isinstance(v, str) else ""
+    except OSError:
+        return ""
+
+
+def run_state(exe: str = "") -> tuple:
+    """注册表 Run 项是否有效。返回 (ok, detail)。"""
+    sub = r"Software\Microsoft\Windows\CurrentVersion\Run"
+    for root, tag in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
+        raw = _run_value(root, sub)
+        if not raw:
+            continue
+        target = _cmd_target(raw)
+        if not os.path.isfile(target):
+            return False, f"{tag} Run 项指向的文件不存在：{target or raw}"
+        if exe and os.path.normcase(os.path.abspath(target)) != os.path.normcase(os.path.abspath(exe)):
+            return False, f"{tag} Run 项指向别的程序：{target}"
+        return True, f"{tag} Run 项 → {target}"
+    return False, "没有注册表启动项"
+
+
+def autostart_state(exe: str = "") -> tuple:
+    """综合判断自启是否真的可用。返回 (ok, kind, detail)，kind ∈ task/run/none。
+
+    顺序固定成 (ok, kind, detail) —— 和 task_state/run_state 一样把「结论」放第一位。
+    曾经写成 (kind, ok, detail)，调用方按 (ok, kind, ...) 解包，`ok` 拿到的是
+    字符串 "task"/"none"（恒为真），自愈逻辑永远不会触发。
+    """
+    ok, detail = task_state(exe)
+    if ok is True:
+        return True, "task", detail
+    ok2, detail2 = run_state(exe)
+    if ok2:
+        return True, "run", detail2
+    if ok is None:
+        return None, "unknown", detail
+    return False, ("task" if _task_file_xml() else "none"), detail
+
+
 def enable_autostart(install_dir, delay=8) -> tuple:
-    """优先计划任务（能延迟、能失败重启），失败退回 Run 注册表项。返回 (方式, 详情)。"""
+    """建开机自启：计划任务优先（能延迟、能失败重启），注册表 Run 兜底。
+
+    建完一定回读校验 —— 建了但坏的，等于没建，而且客户机上看不出来，只能靠
+    重新登录去发现。校验不过就删掉坏任务、退回 Run 项。
+    """
     exe = os.path.join(install_dir, f"{APP_ID}.exe")
     xml = TASK_XML.format(desc=f"{APP_NAME}（登录后自动接管萤石云客户端）",
-                          delay=int(delay), user=_current_user(),
-                          command=f'"{exe}" --auto', workdir=install_dir)
+                          task=TASK_NAME, delay=int(delay), user=_current_user(),
+                          exe=exe, args="--auto", workdir=install_dir)
     tmp = os.path.join(os.environ.get("TEMP", install_dir), f"{APP_ID}_task.xml")
     try:
         with open(tmp, "w", encoding="utf-16") as f:
@@ -507,7 +688,16 @@ def enable_autostart(install_dir, delay=8) -> tuple:
                            capture_output=True, text=True, timeout=30,
                            creationflags=0x08000000)
         if r.returncode == 0:
-            return "计划任务", "已设置登录后 8 秒自动启动"
+            ok, detail = task_state(exe)
+            if ok is True:
+                return "计划任务", "已设置登录后 8 秒自动启动"
+            if ok is None:
+                # 任务建成了，但本机读不回定义（权限/策略）。不当失败处理：
+                # 退回去写 Run 项反而会让开机启动两个实例。
+                return "计划任务", "已创建（本机读不到任务定义，无法当场校验）"
+            print(f"  计划任务校验未通过（{detail}），改为注册表启动项")
+        else:
+            print(f"  计划任务创建返回 {r.returncode}：{(r.stderr or r.stdout).strip()[:200]}")
     except Exception as e:
         print(f"  计划任务创建失败：{e}")
     finally:
@@ -516,15 +706,52 @@ def enable_autostart(install_dir, delay=8) -> tuple:
         except OSError:
             pass
 
-    # 退回 Run 项：不延迟，但任何权限都能写
+    # 坏任务必须先删掉，否则它会一直以 0x80070002 失败，还可能和 Run 项抢着启动
     try:
-        with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
-                                r"Software\Microsoft\Windows\CurrentVersion\Run",
-                                0, winreg.KEY_WRITE) as k:
-            winreg.SetValueEx(k, APP_ID, 0, winreg.REG_SZ, f'"{exe}" --auto')
-        return "注册表启动项", "计划任务被策略禁止，已改用 Run 项（开机立即启动）"
-    except Exception as e:
-        return "", f"开机自启设置失败：{e}"
+        subprocess.run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"],
+                       capture_output=True, timeout=20, creationflags=0x08000000)
+    except Exception:
+        pass
+
+    # 退回注册表：先 HKLM（对所有用户生效，标准用户账户也不会因为提权装到别人
+    # 的 HKCU 里而失效），失败再退当前用户 HKCU。
+    cmd = f'"{exe}" --auto'
+    for root, tag in ((winreg.HKEY_LOCAL_MACHINE, "HKLM"), (winreg.HKEY_CURRENT_USER, "HKCU")):
+        try:
+            with winreg.CreateKeyEx(root, r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                    0, winreg.KEY_WRITE) as k:
+                winreg.SetValueEx(k, APP_ID, 0, winreg.REG_SZ, cmd)
+        except OSError:
+            continue
+        ok, detail = run_state(exe)
+        if ok:
+            return "注册表启动项", f"计划任务不可用，已改用 {tag} Run 项（开机立即启动）"
+    ok, _kind, detail = autostart_state(exe)
+    return "", f"开机自启设置失败：{detail}"
+
+
+def repair_autostart(install_dir, delay=8) -> tuple:
+    """把自启修到可用状态：先清干净，再按最优方式重装一遍。"""
+    disable_autostart()
+    return enable_autostart(install_dir, delay)
+
+
+def _remove_task_file() -> bool:
+    """直接删任务定义文件 —— schtasks 被组策略禁用时的兜底。
+
+    `C:\\Windows\\System32\\Tasks` 只有管理员能写，没权限就静默放弃：残留一条
+    指向已删 exe 的任务不会真的启动什么，最多是每次登录在事件日志里留一条失败。
+    但能删就删干净 —— 卸载后打开「任务计划程序」还看到一条残骸，很不专业。
+    """
+    p = _task_file()
+    if not os.path.isfile(p):
+        return True
+    try:
+        os.chmod(p, stat.S_IWRITE)
+        os.remove(p)
+        return True
+    except OSError:
+        return False
 
 
 def disable_autostart():
@@ -538,13 +765,17 @@ def disable_autostart():
                        creationflags=0x08000000)
     except Exception as e:
         print(f"  删除计划任务失败（忽略）：{e}")
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_SET_VALUE) as k:
-            winreg.DeleteValue(k, APP_ID)
-    except OSError:
-        pass
+    # schtasks 被组策略禁用 / 被沙箱拦截时，上面那句什么也没删掉，这里补一刀
+    if not _remove_task_file():
+        print("  计划任务文件删不掉（权限不足），下次安装会覆盖它")
+    # Run 项可能落在 HKLM（提权安装）也可能落在 HKCU，两处都清
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root, r"Software\Microsoft\Windows\CurrentVersion\Run",
+                                0, winreg.KEY_SET_VALUE) as k:
+                winreg.DeleteValue(k, APP_ID)
+        except OSError:
+            pass
 
 
 # ---------------------------------------------------------------- 进程检查

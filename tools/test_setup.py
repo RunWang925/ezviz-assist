@@ -107,22 +107,10 @@ def main():
     menu = os.path.join(core.start_menu_dir(), core.APP_NAME, f"{core.APP_NAME}.lnk")
     check("开始菜单快捷方式", os.path.isfile(menu))
 
-    auto_ok = False
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
-            winreg.QueryValueEx(k, "ESEzvizAssist")
-            auto_ok = True
-    except OSError:
-        # 计划任务也算自启（正常客户机走的是这条）
-        try:
-            q = subprocess.run(["schtasks", "/Query", "/TN", "ESEzvizAssist"],
-                               capture_output=True, timeout=15,
-                               creationflags=CREATE_NO_WINDOW)
-            auto_ok = q.returncode == 0
-        except Exception:
-            auto_ok = False
-    check("开机自启已设置", auto_ok)
+    # 只看「有没有登记」是不够的：1.0.3 就是登记了、返回码 0，但 Command 写坏，
+    # 登录触发 0x80070002。这里直接查任务里指的文件是否存在、参数对不对。
+    auto_ok, auto_kind, auto_detail = core.autostart_state(exe)
+    check("开机自启已设置且有效", auto_ok, f"[{auto_kind}] {auto_detail}")
 
     # ---------- 自检 ----------
     print("\n【4】运行环境自检（安装器已自动跑过一次，这里复核）")
@@ -146,15 +134,8 @@ def main():
     check("桌面快捷方式已删", not os.path.isfile(desk))
     check("开始菜单已删", not os.path.isdir(os.path.dirname(menu)))
 
-    auto_left = False
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
-            winreg.QueryValueEx(k, "ESEzvizAssist")
-            auto_left = True
-    except OSError:
-        pass
-    check("开机自启已清除", not auto_left)
+    left_ok, left_kind, left_detail = core.autostart_state(exe)
+    check("开机自启已清除", not left_ok, f"[{left_kind}] {left_detail}")
 
     # ---------- 汇总 ----------
     bad = [n for n, ok in results if not ok]

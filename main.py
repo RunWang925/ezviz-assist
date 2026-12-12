@@ -49,6 +49,9 @@ SELFTEST_FLAG = "--selftest"
 # 卸载入口：安装器把它写进「应用和功能」的卸载命令，也放到开始菜单里。
 UNINSTALL_FLAG = "--uninstall"
 
+# 自启修复入口：现场技术支持手动跑一次，把计划任务重建成正确形态。
+REPAIR_FLAG = "--repair-autostart"
+
 
 _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
@@ -382,12 +385,25 @@ def main() -> int:
     if any(a.lower() == UNINSTALL_FLAG for a in sys.argv[1:]):
         return uninstall_flow()
 
+    # 自启修复入口：只修自启，不进自动化流程（现场排障用）
+    if any(a.lower() == REPAIR_FLAG for a in sys.argv[1:]):
+        from app import autostart
+        return autostart.cli_repair()
+
     log = get_logger()
     auto = is_auto_start()
     another = not single_instance()
 
     log.info("=" * 56)
     log.info(f"助手启动 · 模式={'开机自动' if auto else '手动双击'} · 已有实例={another}")
+
+    # 自启自检：正常情况只是读一遍任务定义（毫秒级），发现指错了文件就当场修好。
+    # 1.0.3 就是因为没人回头看一眼，客户机装完重启什么都不发生。
+    try:
+        from app import autostart
+        autostart.ensure(log)
+    except Exception:
+        log.exception("开机自启自检异常（不影响主流程，继续）")
 
     cfg = Config(CONFIG_PATH)
 
