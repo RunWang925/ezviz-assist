@@ -76,7 +76,7 @@ def run_flow(cfg, esc, tst, log, stage):
         tst.set(TITLE, "正在等待系统就绪 · 0s", "info")
         launcher.wait_desktop_ready(cfg, esc, log, st)
 
-    # 1.5) 从这里开始接管键鼠：吞掉人工输入，只放行 ESC。
+    # 1.5) 从这里开始接管鼠标：吞掉人工鼠标输入，键盘一概不碰。
     #      时机必须放在「等桌面就绪」之后 —— 那段是靠键鼠空闲判定要不要让人的，
     #      先锁住的话人一动就被吞掉，程序会一直以为有人在用。
     _engage_input_lock(cfg, tst, log)
@@ -105,22 +105,39 @@ def run_flow(cfg, esc, tst, log, stage):
     inputlock.kick()
     patrol.run(cfg, esc, st)
 
-    # 5) 轮巡已经跑起来，后面不再需要模拟输入 —— 立刻把键鼠还给客户。
+    # 5) 轮巡已经跑起来，后面不再需要模拟输入 —— 立刻把鼠标还给客户。
     #    不还的话客户电脑整天不能动，那比锁不住严重得多。
+    #    提示条第 3 行同时恢复成默认的 ESC 文案（锁定提示不能留在屏幕上）。
     inputlock.stop()
-    tst.set(TITLE, "全屏四宫格已开始 · 轮巡中", "run")
+    tst.set(TITLE, "全屏四宫格已开始 · 轮巡中", "run",
+            hint=toastmod.HINT_DEFAULT)
 
 
 def _engage_input_lock(cfg, tst, log):
-    """按配置锁住键鼠（默认锁）。失败不影响流程，只是回到「靠点击校验抗干扰」。"""
+    """按配置锁住鼠标（默认锁，键盘不锁）。失败不影响流程，只是回到「靠点击校验抗干扰」。
+
+    为什么只锁鼠标、不锁键盘（用户 2026-12-12 定的）：
+      · 键盘一锁，任务管理器按不出来 —— 程序真卡住时客户连结束进程都做不到；
+      · 键盘一锁，Alt+Tab / Win / 输入法全失效，客户会以为整机死机；
+      · 我们的键盘只用来自动填账号密码，那是自己注入的（带标记），根本不需要锁。
+    """
     if not cfg.get("lock_input", True):
-        log.info("lock_input=false，不锁键鼠（靠点击落点校验吸收干扰）")
+        log.info("lock_input=false，不锁鼠标（靠点击落点校验吸收干扰）")
         return
-    ok = inputlock.start(max_hold=float(cfg.get("lock_max_hold", 1200)), log=log)
-    if ok:
-        tst.set(TITLE, "已锁定键鼠 · 按 ESC 可取消", "info")
-    else:
-        log.warning("键鼠锁定没装上，本次靠点击落点校验吸收干扰")
+    ok = inputlock.start(
+        max_hold=float(cfg.get("lock_max_hold", 180)),
+        hard_cap=float(cfg.get("lock_hard_cap", 180)),
+        log=log,
+        block_keyboard=bool(cfg.get("lock_keyboard", False)),
+    )
+    if not ok:
+        log.warning("鼠标锁定没装上，本次靠点击落点校验吸收干扰")
+        return
+    # 锁定期间光标不动，先把它挪到角落，免得冻在画面中央挡住图标/按钮
+    hid.park_cursor()
+    tst.set(TITLE, "鼠标已锁定 · 键盘可正常使用", "info",
+            hint=toastmod.HINT_MOUSE_LOCKED)
+    log.info("鼠标已锁定；键盘不受影响，按 ESC 立即解锁并取消")
 
 
 def hide_console():
@@ -377,20 +394,21 @@ def selftest() -> int:
     except Exception as e:
         rec("剪贴板可用", False, f"{type(e).__name__}: {e}")
 
-    # --- 5c. 键鼠锁定：执行期间要吞掉人工输入，装不上钩子就没防护了 ---
-    #        装不上不算环境故障（有的安全软件会拦低级钩子），程序会自动降级到
-    #        「点击落点校验 + 重试」，所以这里只记 INFO，不判 FAIL。
+    # --- 5c. 鼠标锁定：执行期间要吞掉人工鼠标，装不上钩子就没防护了 ---
+    #        只锁鼠标、不锁键盘（键盘要留着开任务管理器）。装不上不算环境故障
+    #        （有的安全软件会拦低级钩子），程序会自动降级到「点击落点校验 + 重试」，
+    #        所以这里只记 INFO，不判 FAIL。
     try:
         from app import inputlock
-        okl = inputlock.start(max_hold=30)
+        okl = inputlock.start(max_hold=30, hard_cap=30)
         inputlock.stop()
         if okl:
-            rec("键鼠锁定可用", True, "执行时锁住键鼠，按 ESC 解除")
+            rec("鼠标锁定可用", True, "执行时锁住鼠标、键盘不受影响，按 ESC 解锁")
         else:
-            lines.append("[INFO] 键鼠锁定       钩子注册被拒（安全软件可能拦截），"
+            lines.append("[INFO] 鼠标锁定       钩子注册被拒（安全软件可能拦截），"
                          "改用「点击落点校验 + 重试」抗干扰，不影响运行")
     except Exception as e:
-        lines.append(f"[INFO] 键鼠锁定       {type(e).__name__}: {e}")
+        lines.append(f"[INFO] 鼠标锁定       {type(e).__name__}: {e}")
 
     # --- 6. 萤石云客户端：没装就别指望能干活，但这不算环境故障 ---
     try:
@@ -508,7 +526,9 @@ def main() -> int:
 
     # 从窗口里按 ESC 关掉的键会残留，这里清干净再开始
     esc_mon.reset()
-    tst.set(TITLE, "准备开始…", "info")
+    # 上一轮可能留下「已取消」文案或错误加高态，重跑前必须整个复原
+    tst.set(TITLE, "准备开始…", "info", hint=toastmod.HINT_DEFAULT,
+            long=False, closable=False)
 
     rc = 0
     stage = {"name": "启动"}
@@ -545,7 +565,9 @@ def main() -> int:
                         hint="按 ESC 可再次取消")
                 if not esc_mon.wait(5.0):
                     stage["name"] = "重启流程"
-                    tst.set(TITLE, "重新开始…", "info")
+                    # 复原提示条：清掉「已取消」文案，也把错误态留下的加高/✕ 收回去
+                    tst.set(TITLE, "重新开始…", "info",
+                            hint=toastmod.HINT_DEFAULT, long=False, closable=False)
                     continue
                 tst.set(TITLE, "已取消", "warn", hint=toastmod.HINT_CANCELED)
             rc = 0
