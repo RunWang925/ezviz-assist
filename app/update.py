@@ -228,25 +228,51 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
-def download(url: str, dest: str, token="", progress=None, timeout=60,
-             sha256="", size_hint=0, retries=8, log=None) -> str:
-    """断点续传下载，边下边回报进度。progress(已下载, 总大小)。
+class SlowSource(RuntimeError):
+    """这个源太慢，换下一个。"""
 
-    为什么必须续传：客户机走 GitHub Release，45~70MB 的包在低带宽线路上要下
-    十几到几十分钟，中途断流是常态。原来一次性 "wb" 写文件，断一次就从 0 开始，
-    客户永远下不完。这里先把字节写进 dest.part，断线后用 Range 从断点接着下。
-    每次重连都回到原始 URL 重新走一遍 302 —— GitHub 的签名直链一小时就过期，
-    缓存下来的地址续不上。
+
+def build_mirrors(url: str, accel=()) -> list:
+    """原始地址 + 加速前缀 → 候选下载地址，原始地址永远排最后兜底。
+
+    免费 GitHub 加速站（ghfast.top / gh-proxy 之类）只反代文件、不提供
+    清单接口，所以套前缀这一步只能发生在拿到 browser_download_url 之后。
     """
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    part = dest + ".part"
-    total = size_hint or _read_head(url, token) or 0
-    last_err = None
+    out = []
+    for tpl in accel or ():
+        tpl = str(tpl or "").strip()
+        if not tpl:
+            continue
+        got = tpl.replace("{url}", url) if "{url}" in tpl else tpl.rstrip("/") + "/" + url
+        if got and got not in out:
+            out.append(got)
+    if url not in out:
+        out.append(url)
+    return out
 
+
+def _cleanup_parts(dest: str):
+    folder = os.path.dirname(dest) or "."
+    base = os.path.basename(dest)
+    try:
+        for name in os.listdir(folder):
+            if name.startswith(base + ".part"):
+                try:
+                    os.remove(os.path.join(folder, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _download_one(src, part, token, progress, timeout, total, retries, log,
+                  min_speed=0.0, probe=8.0):
+    """单源下载（断点续传）。开跑 probe 秒仍低于 min_speed 就抛 SlowSource。"""
+    last_err = None
     for attempt in range(retries + 1):
         done = os.path.getsize(part) if os.path.exists(part) else 0
         if total and done >= total:
-            break
+            return total
         if done and not total:
             # 不知道总大小，续传无从判断是否完整，宁可重下
             try:
@@ -256,9 +282,10 @@ def download(url: str, dest: str, token="", progress=None, timeout=60,
             done = 0
 
         start = done
+        started = time.time()
         try:
             headers = {"Range": f"bytes={start}-"} if start else {}
-            resp = _request(url, token, timeout, headers=headers)
+            resp = _request(src, token, timeout, headers=headers)
             if start and getattr(resp, "status", 200) != 206:
                 # 服务器不认 Range（或签名直链换了目标），只能从头来
                 resp.close()
@@ -267,7 +294,8 @@ def download(url: str, dest: str, token="", progress=None, timeout=60,
                 except OSError:
                     pass
                 start = 0
-                resp = _request(url, token, timeout)
+                started = time.time()
+                resp = _request(src, token, timeout)
 
             if not total:
                 clen = int(resp.headers.get("Content-Length") or 0)
@@ -286,6 +314,15 @@ def download(url: str, dest: str, token="", progress=None, timeout=60,
                     if progress and (now - last_report > 0.25):
                         last_report = now
                         progress(done, total)
+                    if min_speed and start == 0:
+                        span = now - started
+                        if span > probe:
+                            rate = done / span
+                            if rate < min_speed:
+                                raise SlowSource(
+                                    f"速度只有 {rate / 1024:.0f} KB/s"
+                                    f"（阈值 {min_speed / 1024:.0f} KB/s）"
+                                )
 
             if progress:
                 progress(done, total or done)
@@ -293,35 +330,75 @@ def download(url: str, dest: str, token="", progress=None, timeout=60,
             got = os.path.getsize(part)
             if total and got < total:
                 raise IOError(f"传输提前结束，只收到 {got}/{total} 字节")
-            break
-        except Exception as exc:  # 网络中断、超时、服务端 5xx 都走这里
+            return got
+        except SlowSource:
+            raise
+        except Exception as exc:  # 网络中断、超时、服务端 5xx
             last_err = exc
             if log:
-                log(f"下载中断（第 {attempt + 1}/{retries + 1} 次），{_human_rate(done, total)}，准备续传：{exc}")
+                log(f"下载中断（第 {attempt + 1}/{retries + 1} 次），准备续传：{exc}")
             if attempt >= retries:
                 raise
             time.sleep(min(2 + attempt * 2, 10))
+    if last_err:
+        raise last_err
 
-    if sha256:
-        got = _sha256_file(part)
-        if got.lower() != sha256.strip().lower():
-            try:
-                os.remove(part)
-            except OSError:
-                pass
-            raise ValueError(
-                f"安装包校验失败（sha256 不符）\n期望 {sha256[:16]}…\n实际 {got[:16]}…"
-            )
 
-    if os.path.exists(dest):
+def download(url: str, dest: str, token="", progress=None, timeout=60,
+             sha256="", size_hint=0, retries=8, log=None, accel=(),
+             min_speed=0.0) -> str:
+    """多源 + 断点续传下载，边下边回报进度。progress(已下载, 总大小)。
+
+    客户机走 GitHub Release 又慢又断：57MB 在 33KB/s 上要半小时，断一次还得
+    从零开始。这里两件事一起做：
+      1. 按 accel 的加速前缀生成候选源，某源开跑 8 秒还没到 min_speed 就换
+         下一个 —— 挂掉的加速站只会耽误几秒，不会把更新拖死；
+      2. 每个源各一份 .part，断了用 Range 从断点接着下，已下的字节不重下。
+    兜底源（原始 URL）不做慢速判定：它再慢也得让客户下完，不能因为慢就报错。
+    """
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    targets = build_mirrors(url, accel)
+    total = size_hint or 0
+    errors = []
+
+    for idx, src in enumerate(targets):
+        part = f"{dest}.part{idx}"
+        last = idx == len(targets) - 1
+        if not total:
+            total = _read_head(src, token) or 0
         try:
-            os.remove(dest)
-        except OSError:
-            pass
-    os.replace(part, dest)
-    if total and last_err and log:
-        log(f"下载完成（期间重试过）：{total / 1048576:.1f} MB")
-    return dest
+            if log:
+                log(f"下载源 {idx + 1}/{len(targets)}：{src}")
+            _download_one(src, part, token, progress, timeout, total, retries,
+                          log, min_speed=0.0 if last else min_speed)
+
+            if sha256:
+                got = _sha256_file(part)
+                if got.lower() != sha256.strip().lower():
+                    try:
+                        os.remove(part)
+                    except OSError:
+                        pass
+                    raise ValueError(
+                        f"sha256 不符（期望 {sha256[:16]}… 实际 {got[:16]}…）"
+                    )
+
+            if os.path.exists(dest):
+                try:
+                    os.remove(dest)
+                except OSError:
+                    pass
+            os.replace(part, dest)
+            _cleanup_parts(dest)
+            if log:
+                log(f"下载完成：{os.path.getsize(dest) / 1048576:.1f} MB（第 {idx + 1} 个源）")
+            return dest
+        except Exception as exc:
+            errors.append(f"源{idx + 1} {src}\n    {type(exc).__name__}: {exc}")
+            if log:
+                log(f"源 {idx + 1} 不可用，换下一个：{type(exc).__name__}: {exc}")
+
+    raise RuntimeError("所有下载源都失败了：\n" + "\n".join(errors))
 
 
 def _human_rate(done, total) -> str:
@@ -540,7 +617,9 @@ def run_update(cfg, log, status=None, confirm=None, parent=None) -> tuple:
     log.info(f"{TAG} 开始下载 {info['url']}（{human_size(info['size']) if info['size'] else '大小未知'}）")
     try:
         download(info["url"], zip_path, token, on_progress, sha256=info["sha256"],
-                 size_hint=info["size"], log=lambda m: log.warning(f"{TAG} {m}"))
+                 size_hint=info["size"], log=lambda m: log.warning(f"{TAG} {m}"),
+                 accel=cfg.get("update_accel") or [],
+                 min_speed=float(cfg.get("update_min_speed_kb", 120) or 0) * 1024)
     except Exception as e:
         log.warning(f"{TAG} 下载失败 {type(e).__name__}: {e}")
         return False, f"下载安装包失败，请检查网络后重试。\n\n{type(e).__name__}: {e}"

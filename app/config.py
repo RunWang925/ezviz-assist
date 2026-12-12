@@ -122,6 +122,16 @@ DEFAULT = {
     # 这里的顺序依次尝试，第一个能读出清单的就用它来下载。
     # 例：["https://your-oss.oss-cn-hangzhou.aliyuncs.com/ezviz/version.json"]
     "update_mirrors": [],
+    # 免费 GitHub 加速前缀（只反代文件、不提供清单，所以只能套在下载地址上）。
+    # 程序按顺序试：某源开跑 8 秒还没到 update_min_speed_kb 就换下一个，
+    # 原始地址永远排最后兜底 —— 加速站全挂也只是慢，不会更新失败。
+    # {url} 会被替换成完整的 release 资产地址。
+    "update_accel": [
+        "https://ghfast.top/{url}",
+        "https://gh-proxy.com/{url}",
+    ],
+    # 低于这个速度（KB/s）判定该源太慢，换下一个。0 = 不判定。
+    "update_min_speed_kb": 120,
 }
 
 

@@ -58,7 +58,8 @@ def main():
 
     work = tempfile.mkdtemp(prefix="resume_")
     dest = os.path.join(work, "pkg.zip")
-    part = dest + ".part"
+    # download() 给每个候选源分配独立的半成品：第 1 个源 = .part0
+    part = dest + ".part0"
     half = len(PAYLOAD) // 2
     with open(part, "wb") as fh:
         fh.write(PAYLOAD[:half])
@@ -83,7 +84,8 @@ def main():
 
     assert httpd.ranges and httpd.ranges[0] == half, f"服务端没收到断点 Range：{httpd.ranges}"
     assert got == PAYLOAD, "下载内容与源不一致"
-    assert not os.path.exists(part), ".part 没有被清掉"
+    leftover = [n for n in os.listdir(work) if ".part" in n]
+    assert not leftover, f"半成品没清干净：{leftover}"
     assert seen and seen[0] >= half, f"进度没从断点起步：{seen[:3]}"
     print(f"服务端收到的 Range 起点：{httpd.ranges}")
     print(f"进度起点：{seen[0]} 字节 → `{len(got)} 字节")
