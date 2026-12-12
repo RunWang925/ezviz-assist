@@ -18,7 +18,18 @@ import win32con
 USER32 = ctypes.windll.user32
 KERNEL32 = ctypes.windll.kernel32
 
+# pywin32 的 mouse_event/keybd_event 把 dwExtraInfo 当 C long，传满 32 位会 OverflowError。
+# 直接声明原型：dwExtraInfo 用 ULONG_PTR（c_size_t），两个函数都能收下完整标记值。
+USER32.mouse_event.argtypes = [ctypes.c_uint, ctypes.c_long, ctypes.c_long,
+                              ctypes.c_ulong, ctypes.c_size_t]
+USER32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte,
+                               ctypes.c_ulong, ctypes.c_size_t]
+
 _MODIFIER_VKS = (0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5)
+
+# 我们自己注入的事件都带这个标记。app/inputlock.py 的低级钩子靠它区分
+# 「人操作的」和「程序发的」——锁定期间只放行带标记的。改这个值必须同步那边。
+EXTRA_INFO = 0x61A55A17
 _SAFE_CURSOR = (5, 5)
 
 _last_action_ts = 0.0
@@ -90,9 +101,9 @@ def move(x: int, y: int, settle=0.12):
 
 
 def _click_here(hold=0.06, after=0.10) -> None:
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+    USER32.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, EXTRA_INFO)
     time.sleep(hold)
-    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    USER32.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, EXTRA_INFO)
     time.sleep(after)
     mark_action()
 
@@ -115,9 +126,9 @@ def double_click(x: int, y: int) -> bool:
     if not _place(x, y):
         return False
     for _ in range(2):
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+        USER32.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, EXTRA_INFO)
         time.sleep(0.03)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+        USER32.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, EXTRA_INFO)
         time.sleep(0.05)
     time.sleep(0.15)
     mark_action()
@@ -160,11 +171,11 @@ def park_cursor():
 # ---------------- 键盘 ----------------
 
 def key_down(vk: int):
-    win32api.keybd_event(vk, _sc(vk), 0, 0)
+    USER32.keybd_event(vk, _sc(vk), 0, EXTRA_INFO)
 
 
 def key_up(vk: int):
-    win32api.keybd_event(vk, _sc(vk), win32con.KEYEVENTF_KEYUP, 0)
+    USER32.keybd_event(vk, _sc(vk), win32con.KEYEVENTF_KEYUP, EXTRA_INFO)
 
 
 def key_tap(vk: int, hold=0.03):
@@ -405,15 +416,31 @@ def select_all_and_clear(settle=0.2):
 
 # ---------------- 安全释放 ----------------
 
+# 异常路径统一收口在 release_all()。输入锁定（app/inputlock.py）注册到这里，
+# 任何一处调 release_all 都会顺带解锁 —— 不会出现「报错了但鼠标还锁着」。
+_release_hooks = []
+
+
+def on_release(fn):
+    """注册一个随 release_all() 执行的清理函数（幂等、异常吞掉）。"""
+    if fn not in _release_hooks:
+        _release_hooks.append(fn)
+
+
 def release_all():
     """无条件释放鼠标三键 + 所有修饰键。任何异常路径、程序退出前都必须调用。"""
+    for fn in list(_release_hooks):
+        try:
+            fn()
+        except Exception:
+            pass
     clip_release()          # 先解除光标范围限制，否则用户鼠标被困在窗口里
     park_cursor()
     time.sleep(0.1)
     try:
         for mk in (0x01, 0x02, 0x04):
             if USER32.GetAsyncKeyState(mk) & 0x8000:
-                USER32.mouse_event(mk | 0x0004, 0, 0, 0, 0)
+                USER32.mouse_event(mk | 0x0004, 0, 0, 0, EXTRA_INFO)
     except Exception:
         pass
     for vk in _MODIFIER_VKS:

@@ -30,6 +30,7 @@ if BASE not in sys.path:
 from app import branding                 # noqa: E402
 from app import esc as escmod          # noqa: E402
 from app import hid, launcher, login, navigate, patrol, toast as toastmod, winapi  # noqa: E402
+from app import inputlock                # noqa: E402
 from app.config import Config          # noqa: E402
 from app.logger import get_logger      # noqa: E402
 from app.ui_setup import SetupDialog, open_setup   # noqa: E402
@@ -75,14 +76,21 @@ def run_flow(cfg, esc, tst, log, stage):
         tst.set(TITLE, "正在等待系统就绪 · 0s", "info")
         launcher.wait_desktop_ready(cfg, esc, log, st)
 
+    # 1.5) 从这里开始接管键鼠：吞掉人工输入，只放行 ESC。
+    #      时机必须放在「等桌面就绪」之后 —— 那段是靠键鼠空闲判定要不要让人的，
+    #      先锁住的话人一动就被吞掉，程序会一直以为有人在用。
+    _engage_input_lock(cfg, tst, log)
+
     # 2) 拉起客户端（先查再启，已在跑就接管）
     st("启动客户端")
+    inputlock.kick()
     launcher.ensure_client(cfg, esc, log, st)
     kind, _hwnd, _rect = launcher.wait_client_ui(cfg, esc, log, st)
 
     # 3) 登录
     if kind == "login":
         st("登录")
+        inputlock.kick()
         login.login(cfg, esc, st)
     else:
         log.info("启动后直接是主界面，跳过登录")
@@ -94,32 +102,25 @@ def run_flow(cfg, esc, tst, log, stage):
 
     # 4) 进入视频监控页 → 轮巡
     st("轮巡")
-    _lock_cursor_if_needed(cfg, log)
+    inputlock.kick()
     patrol.run(cfg, esc, st)
+
+    # 5) 轮巡已经跑起来，后面不再需要模拟输入 —— 立刻把键鼠还给客户。
+    #    不还的话客户电脑整天不能动，那比锁不住严重得多。
+    inputlock.stop()
     tst.set(TITLE, "全屏四宫格已开始 · 轮巡中", "run")
 
 
-def _lock_cursor_if_needed(cfg, log):
-    """lock_input=true 时把光标限制在客户端窗口内（默认关）。
-
-    这不是 BlockInput：键盘完全不受影响，人的鼠标只是出不了客户端窗口。
-    真实目的是防止轮巡期间有人把鼠标点到别的程序上、把我们正在点的位置抢走。
-    进程退出时系统会自动解除；我们的 finally 里也会主动解除。
-    没开这个开关时靠 hid.click 的落点校验 + 重试吸收干扰，同样不会误点。
-    """
-    if not cfg.get("lock_input", False):
+def _engage_input_lock(cfg, tst, log):
+    """按配置锁住键鼠（默认锁）。失败不影响流程，只是回到「靠点击校验抗干扰」。"""
+    if not cfg.get("lock_input", True):
+        log.info("lock_input=false，不锁键鼠（靠点击落点校验吸收干扰）")
         return
-    try:
-        mw = winapi.find_main_window()
-        if not mw:
-            return
-        hwnd, rect = mw
-        if hid.clip_to(rect):
-            log.info(f"已把光标限制在客户端窗口内 {rect}（lock_input=true）")
-        else:
-            log.warning("光标范围限制没设置成功，继续运行（不影响流程）")
-    except Exception as e:
-        log.warning(f"光标范围限制异常：{e}")
+    ok = inputlock.start(max_hold=float(cfg.get("lock_max_hold", 1200)), log=log)
+    if ok:
+        tst.set(TITLE, "已锁定键鼠 · 按 ESC 可取消", "info")
+    else:
+        log.warning("键鼠锁定没装上，本次靠点击落点校验吸收干扰")
 
 
 def hide_console():
@@ -375,6 +376,21 @@ def selftest() -> int:
                  f"程序已支持改用直输兜底，仍建议关掉剪贴板同步）")
     except Exception as e:
         rec("剪贴板可用", False, f"{type(e).__name__}: {e}")
+
+    # --- 5c. 键鼠锁定：执行期间要吞掉人工输入，装不上钩子就没防护了 ---
+    #        装不上不算环境故障（有的安全软件会拦低级钩子），程序会自动降级到
+    #        「点击落点校验 + 重试」，所以这里只记 INFO，不判 FAIL。
+    try:
+        from app import inputlock
+        okl = inputlock.start(max_hold=30)
+        inputlock.stop()
+        if okl:
+            rec("键鼠锁定可用", True, "执行时锁住键鼠，按 ESC 解除")
+        else:
+            lines.append("[INFO] 键鼠锁定       钩子注册被拒（安全软件可能拦截），"
+                         "改用「点击落点校验 + 重试」抗干扰，不影响运行")
+    except Exception as e:
+        lines.append(f"[INFO] 键鼠锁定       {type(e).__name__}: {e}")
 
     # --- 6. 萤石云客户端：没装就别指望能干活，但这不算环境故障 ---
     try:

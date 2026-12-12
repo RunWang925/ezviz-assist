@@ -70,7 +70,8 @@ DEFAULT = {
     "ready_poll_ms": 500,            # 桌面就绪检测粒度
     "ready_timeout": 45,             # 最长等系统就绪，超时则强启客户端
     "input_idle_ms": 1500,           # 判定「有人在动键鼠」的空闲门槛
-    "lock_input": False,             # true=轮巡期间把光标限制在客户端窗口内（不锁键盘）
+    "lock_input": True,              # 执行期间锁住键鼠（ESC 解除；轮巡起来后自动解锁）
+    "lock_max_hold": 1200,           # 最多锁多少秒，超时自动放行（防止把人锁死）
     "launch_timeout": 90,            # 等客户端窗口出现的最长秒数
 
     # --- 登录段 ---

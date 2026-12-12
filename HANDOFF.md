@@ -10,10 +10,10 @@
 
 | 问题 | 答案 |
 |---|---|
-| 现在什么版本 | `1.0.6`（`app/branding.py` 的 `VERSION`） |
-| 发到哪了 | GitHub Release `v1.0.6`，两个资产：`zip`（绿色包/在线更新）+ `Setup.exe`（客户安装用） |
+| 现在什么版本 | `1.0.7`（`app/branding.py` 的 `VERSION`） |
+| 发到哪了 | GitHub Release `v1.0.7`，两个资产：`zip`（绿色包/在线更新）+ `Setup.exe`（客户安装用） |
 | 能用吗 | 本机端到端测试通过；客户机已实测两台，报错均已修（剪贴板见 ISSUE-11、人工动鼠标见 ISSUE-13） |
-| 有已知坏点吗 | 详见 [§7 问题台账](#7-问题台账)：已修 3 条（ISSUE-11/12/13），未修 10 条，其中 1 条 P0（条件触发会静默闪退），5 条 P1 |
+| 有已知坏点吗 | 详见 [§7 问题台账](#7-问题台账)：已修 3 条（ISSUE-11/12/13，13 含真锁键鼠），未修 10 条，其中 1 条 P0（条件触发会静默闪退），5 条 P1 |
 | 下一版怎么发 | 见 [§10 构建与发布](#10-构建--测试--发布)，4 条命令 |
 | 最不该动的地方 | 见 [§12 改动守则](#12-改动守则红线)，有 6 条红线 |
 
@@ -86,6 +86,7 @@
 | `app/launcher.py` | 191 | 桌面就绪检测、客户端启动与查重 | `ensure_client()` `wait_client_ui()` | 中 |
 | `app/vision.py` | 163 | 抓屏 + 模板匹配 + 颜色统计 | `match_one()` `find_white_panel()` | 中（阈值都在调用方） |
 | `app/config.py` | 185 | 配置读写 + DPAPI | `Config` `DEFAULT` | 低 |
+| `app/inputlock.py`（新）| **执行期间锁键鼠**（WH_KEYBOARD_LL/WH_MOUSE_LL）。改锁定逻辑必看 ISSUE-13 |
 | `app/hid.py` | 171 | 键鼠注入 + `release_all()` | — | **高**（漏放键会让整机失去输入） |
 | `app/autostart.py` | 113 | 自启自检与自愈 | `check()` `ensure()` | 中 |
 | `app/esc.py` | 102 | ESC 全局监听，`sleep` 可中断 | `EscMonitor` | 低 |
@@ -246,10 +247,26 @@
 - **验证**：`tools/test_interfere.py` 11 项全过 —— 正常点击返回 True；后台线程每 5 ms
   抢一次光标时 `click` 返回 False、计数 +1、且**光标没被留在目标点（证明没按下去）**；
   干扰停止后立即恢复；传过期矩形时 `_live_rect` 能纠偏。
-- **为什么不用 `BlockInput` 真锁**：`BlockInput` 需要管理员权限，且我们进程若被任务管理器
-  强杀/崩溃，用户的**键鼠会一起被冻住**——那比点错一次严重得多。改成可选的
-  `lock_input`（`ClipCursor`，只限光标范围、不影响键盘、进程退出系统自动解除），默认关。
-  常态下靠落点校验 + 重试吸收干扰，效果等价且无风险。
+- **为什么不用 `BlockInput`，改用低级钩子**（用户明确要求"跑的时候把鼠标锁住，除非报错或按 ESC 才解除"）：
+  `BlockInput` 三处致命问题 —— ① 要管理员权限，标准用户账户直接失败；② 它把输入挡在系统层，
+  连我们自己的 `GetAsyncKeyState` 也读不到，**ESC 取消永远检测不出来**，等于真把人锁死；
+  ③ 进程被强杀时输入可能一直被封（微软只承诺"调用线程负责解除"，不保证进程死亡后恢复）。
+  实现改为 `WH_KEYBOARD_LL` / `WH_MOUSE_LL`（`app/inputlock.py`）：
+  - 钩子活在**本进程内**，进程消失钩子立刻失效 → 绝不会永久锁死，这是最关键的差别；
+  - 回调按 `dwExtraInfo` 区分「人操作的」和「我们注入的」（`hid.EXTRA_INFO` 标记），
+    我们的点击/按键照常通过，所以锁定期间程序自己还能干活；
+  - `VK_ESCAPE` 单独放行 → `esc` 模块读得到，取消链路完整；
+  - 不需要管理员权限；
+  - 兜底：`lock_max_hold`（默认 1200s）到点自动放行，主流程卡死也不会把用户困住；
+  - `hid.release_all()` 注册了 `inputlock.stop`，任何报错/ESC/退出路径都会顺带解锁。
+- **锁定的生命周期**：从「等桌面就绪之后」开始，到「`patrol.run()` 返回（轮巡已启动）」结束。
+  为什么不在流程最开头锁：`wait_desktop_ready` 靠键鼠空闲判定要不要让人，先锁住的话
+  人一动就被吞掉，程序会一直以为有人在用。为什么轮巡起来就解锁：那时不再需要模拟输入，
+  再锁着客户电脑整天不能动，比锁不住严重得多。
+- **验证**：`tools/test_interfere.py` 11 项 + `tools/test_inputlock.py` 10 项全过 ——
+  后者证明：锁定后不带标记的鼠标移动被吞（光标不动）、带标记的移动生效、
+  ESC 能穿到系统（`GetAsyncKeyState=0x8001`）、`hid.click` 在锁定下仍有效、
+  `release_all()` 会顺带解锁、解锁后人的操作恢复。
 - **残留风险**（未解决，记在这里）：逐字符输入（`type_keys` / `WM_CHAR`）被干扰时，
   可能只打进一部分字符。`paste_text` 会拿"发出字符数 < 总长"判失败并让上层重填，
   但如果发出数够、只是顺序或内容出错（丢了一个 keyup），像素复核只判"非空"看不出内容错，
@@ -350,7 +367,8 @@
 | `block_invalid_devices` | true | `patrol.ensure_block_invalid()` |
 | `auto_fullscreen` | true | `patrol.run()` |
 | `ready_timeout` / `ready_poll_ms` / `input_idle_ms` | 45/500/1500 | `launcher` |
-| `lock_input` | false | `main._lock_cursor_if_needed()`（true=轮巡期间 `ClipCursor` 限制光标在客户端窗口内，**不锁键盘**） |
+| `lock_input` | true | `main._engage_input_lock()` → `app/inputlock.py`。**执行期间真锁键鼠**（低级钩子吞掉人工输入，只放行 ESC 和程序自己注入的事件）；轮巡起来后自动解锁 |
+| `lock_max_hold` | 1200 | 同上。最多锁多少秒，超时自动放行（防把人锁死） |
 | `launch_timeout` | 90 | `launcher.wait_client_ui()` |
 | `login_timeout` | 60 | `login._wait_login_window()` |
 | `login_net_retry_delays` | `[5,8,12,15,20,25]` | `login.login()` |
@@ -521,7 +539,13 @@ GCM 不认 socks，需要 `GCM_HTTP_PROXY=http://...`；`publish_release.py` 走
 14. **`mouse_event` 点在「当时的光标位置」**，不是你 `SetCursorPos` 的那个点。
     `SetCursorPos(x,y)` → `sleep(0.12)` → down/up 之间存在竞态，人手一挪就点偏。
     凡是"先移再点"的写法都必须回读 `GetCursorPos` 确认，见 ISSUE-13。
-15. **缓存的窗口 `rect` 会过期**。人在拖窗口时，用旧 rect 换算出的坐标会整体偏移，
+15. **pywin32 的 `mouse_event` / `keybd_event` 把 `dwExtraInfo` 当 C `long`**，
+    传 0x80000000 以上会 `OverflowError`。要传满 32 位就自己声明原型：
+    `argtypes=[c_uint, c_long, c_long, c_ulong, c_size_t]`，直接调 `USER32.mouse_event`。
+16. **`WH_*_LL` 的钩子回调是在「装钩子的那个线程」处理消息时被调用的**，
+    所以那个线程必须有消息泵（`PeekMessage` 循环）。没有消息泵的话钩子装得上、
+    但回调永远不触发——表现为"锁定没生效"。
+17. **缓存的窗口 `rect` 会过期**。人在拖窗口时，用旧 rect 换算出的坐标会整体偏移，
     动作落到窗口外。每次动手前重读 `GetWindowRect`，不要一次取用到底。
 
 ---
