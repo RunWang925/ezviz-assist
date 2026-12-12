@@ -41,12 +41,12 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | `https://github.com/RunWang925/ezviz-assist`（**public**，客户机匿名下载更新用） |
-| 最后提交 | `b173ebd` fix(autostart): 计划任务 Command 不能带引号和参数 |
+| 最后提交 | `f3426a0` fix(input): 客户机剪贴板被占用时账号密码填不进去 |
 | Python | `C:/Users/Zoe/.workbuddy/binaries/python/versions/3.13.12/python.exe`（固定，**无 tkinter**） |
-| 本机安装位置 | `C:\Program Files\ESEzvizAssist`（已装 1.0.4，计划任务校验通过） |
-| 测试覆盖 | `tools/test_setup.py` 端到端装/卸 19 项断言；`tools/stress_login.py` 连续登录压测（跑过 21 轮） |
-| 客户机状态 | 已实测，用户在评估"要不要改下一版" |
-| 已知限制 | Win7/Win8 不支持（Python 3.13 要求 Win10+），安装器会拦下 |
+| 本机安装位置 | `C:\Program Files\ESEzvizAssist`（已装 1.0.5，自检全过） |
+| 测试覆盖 | `tools/test_setup.py` 端到端装/卸 19 项；`tools/test_clip.py` 三层输入兜底单测；`tools/test_typing.py` 真客户端登录框逐种输入方式验证；`tools/test_login_noclip.py` 强制剪贴板全断跑完整登录段；`tools/stress_login.py` 连续登录压测（跑过 21 轮） |
+| 客户机状态 | 第一台实测暴露「剪贴板不可用」，1.0.5 已修，待客户重新安装验证 |
+| 已知限制 | Win7/Win8 不支持（Python 3.13 要求 Win10+），安装器会拦下；GitHub 直连 33KB/s，更新靠加速站 |
 
 ---
 
