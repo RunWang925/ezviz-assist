@@ -8,7 +8,7 @@ import os
 import sys
 
 APP_NAME = "萤石云商业居自动助手"
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 SUBTITLE = f"v{VERSION} · 基准 1920×1080 · 客户端 2.9.2.64177"
 
 

@@ -148,6 +148,30 @@ def _relrect2abs(rect, box):
     )
 
 
+def _live_rect(rect, hwnd, log=None):
+    """取登录窗此刻的真实矩形。
+
+    登录窗的 rect 在流程开始时取一次，之后填账号、填密码、点登录都用它换算坐标。
+    如果这期间有人把窗口挪了（远控下很常见：一只手在拖窗口，一只手在点别的），
+    所有坐标会整体偏移，我们就会点到窗口外——可能点到桌面、点到别的程序。
+    所以每次动手之前重新读一次真实矩形，变了就按新位置算，并记一条日志。
+    """
+    if not hwnd:
+        return rect
+    try:
+        r = winapi.window_rect(hwnd)
+    except Exception:
+        return rect
+    if not r or r[2] - r[0] < 200 or r[3] - r[1] < 200:
+        return rect                     # 取不到或尺寸异常，沿用旧的
+    r = tuple(int(v) for v in r)
+    if r != tuple(int(v) for v in rect):
+        if log:
+            log.warning(f"登录窗位置/尺寸变了 {tuple(rect)} → {r}（有人动过窗口），按新位置重算坐标")
+        return r
+    return rect
+
+
 # ---------------- 状态探测 ----------------
 
 def refresh_login_window():
@@ -219,12 +243,20 @@ def _paste_into(rect, rel, text, esc, tag, log=None):
 
     客户机实测（2026-12-12 第一台）：剪贴板被远控软件/终端管控长期占用，
     OpenClipboard 返回 ERROR_ACCESS_DENIED，旧代码一次失败就抛 RuntimeError
-    把整个流程停下。现在：剪贴板内部重试 8 次（约 1.4s）→ 失败改用 SendInput
+    把整个流程停下。现在：剪贴板内部重试 8 次（约 1.4s）→ 失败改用真实按键
     逐字符直输 → 再失败用 WM_CHAR 直投焦点窗口 → 仍然不行才在这里重来一轮。
+
+    另一条实测：点输入框那一刻若有人挪鼠标，mouse_event 会落在别的位置，
+    字就打到别人窗口里去了。所以点不中要当「没点」重试，不能当成功继续粘贴。
     """
     last = ""
     for attempt in range(1, 4):
-        hid.click(*_rel2abs(rect, rel))
+        if not hid.click(*_rel2abs(rect, rel)):
+            if log:
+                log.warning(f"{tag}输入框点不中：光标被其它操作抢走，0.4s 后重试")
+            esc.sleep(0.4)
+            last = "点不中输入框（光标被抢走）"
+            continue
         esc.sleep(0.18)
         hid.select_all_and_clear()
         ok, info = hid.paste_text(text)
@@ -238,9 +270,9 @@ def _paste_into(rect, rel, text, esc, tag, log=None):
             log.warning(f"{tag}第 {attempt} 次填入失败：{info}")
         esc.sleep(0.5)
     raise RuntimeError(
-        f"{tag}输入失败：剪贴板、直输、消息投递三条路都没把字打进去（{last}）。"
-        "常见原因是远控软件/剪贴板管理工具正占用剪贴板，或安全软件拦截了模拟输入。"
-        "可先关掉远控的「剪贴板同步」后重试，或在客户端里手动登录一次再启动本程序。"
+        f"{tag}输入失败：{last}。"
+        "常见原因是远控软件/剪贴板管理工具正占用剪贴板，或安全软件拦截了模拟输入，"
+        "或有人同时在动鼠标键盘。可先关掉远控的「剪贴板同步」后重试，或在客户端里手动登录一次再启动本程序。"
     )
 
 
@@ -254,11 +286,13 @@ def _fill_credentials(cfg, rect, hwnd, esc, log):
     log.info(f"填写账号密码（账号尾号 {cfg.account[-4:]}）")
     winapi.focus_window(hwnd)
     esc.sleep(0.25)
+    hid.reset_interference()
 
     for name, rel, text, tag in (
         ("account", REL["account"], cfg.account, "账号"),
         ("password", REL["password"], cfg.password, "密码"),
     ):
+        rect = _live_rect(rect, hwnd, log)      # 坐标基准必须是当下的真实矩形
         _paste_into(rect, rel, text, esc, tag, log)
         n = text_pixels(rect, name)
         if n >= PIX_MIN_TEXT:
@@ -266,6 +300,7 @@ def _fill_credentials(cfg, rect, hwnd, esc, log):
             continue
 
         log.warning(f"{tag}框像素只有 {n}，看起来没落字 → 对这一格补填一次")
+        rect = _live_rect(rect, hwnd, log)
         _paste_into(rect, rel, text, esc, tag, log)
         n2 = text_pixels(rect, name)
         log.info(f"{tag}补填后像素 {n2}")
@@ -275,18 +310,27 @@ def _fill_credentials(cfg, rect, hwnd, esc, log):
                 "可能是剪贴板被占用或客户端未接受键盘输入，请重试或手动确认。"
             )
 
-    _ensure_remember(rect, esc, log)
+    rect = _live_rect(rect, hwnd, log)
+    _ensure_remember(rect, esc, log, hwnd)
+    noise = hid.interference_count()
+    if noise:
+        log.warning(f"填表期间鼠标被别人动过 {noise} 次，已自动重试（不影响结果）")
     hid.park_cursor()
+    return rect
 
 
-def _ensure_remember(rect, esc, log):
+def _ensure_remember(rect, esc, log, hwnd=0):
     """只在确实未勾时点一次；点完必须复检。已勾再点会取消。"""
+    rect = _live_rect(rect, hwnd, log)
     st = probe_fields(rect)
     log.info(f"记住密码 蓝占比={st['remember']:.3f} 已勾={st['remember_checked']}")
     if st["remember_checked"]:
         return True
     for i in range(2):
-        hid.click(*_rel2abs(rect, REL["remember"]))
+        if not hid.click(*_rel2abs(rect, REL["remember"])):
+            log.warning(f"补勾第{i + 1}次：光标被抢走，没点出去")
+            esc.sleep(0.3)
+            continue
         esc.sleep(0.35)
         st = probe_fields(rect)
         log.info(f"补勾第{i + 1}次后 蓝占比={st['remember']:.3f}")
@@ -328,10 +372,21 @@ def _wait_login_window(cfg, esc, log, status=None, timeout=None):
 
 # ---------------- 主流程 ----------------
 
-def _click_login(rect, esc, log):
+def _click_login(rect, esc, log, hwnd=0):
+    """点「登录」。点不中就重来（光标被人工操作抢走时 mouse_event 会落到别处）。"""
     esc.check()
-    hid.click(*_rel2abs(rect, REL["login_btn"]))
-    log.info("已点登录，等待结果")
+    rect = _live_rect(rect, hwnd, log)
+    pos = _rel2abs(rect, REL["login_btn"])
+    for i in range(3):
+        if hid.click(*pos):
+            log.info("已点登录，等待结果")
+            return True
+        log.warning(f"第 {i + 1} 次没点中登录按钮（光标被抢走），0.4s 后重试")
+        esc.sleep(0.4)
+        rect = _live_rect(rect, hwnd, log)
+        pos = _rel2abs(rect, REL["login_btn"])
+    log.error("登录按钮连续 3 次没点中：有人一直在动鼠标")
+    return False
 
 
 def _reacquire(cfg, esc, log, status, timeout=20):
@@ -354,7 +409,7 @@ def _retry_with_credentials(cfg, rect, hwnd, esc, log, status) -> bool:
     if status:
         status("重新填写账号密码再试")
     _fill_credentials(cfg, rect, hwnd, esc, log)
-    _click_login(rect, esc, log)
+    _click_login(rect, esc, log, hwnd)
     return _wait_login_result(cfg, esc, log, timeout=15.0)
 
 
@@ -407,7 +462,7 @@ def login(cfg, esc=None, status=None) -> bool:
         # 客户机第一台就是卡在这里整条流程停掉；现在先进去，进不去才报错。
         log.error(f"自动填表失败：{e}")
         log.warning("改为直接点登录（依赖客户端自己保存的账号密码）")
-        _click_login(rect, esc, log)
+        _click_login(rect, esc, log, hwnd)
         if _wait_login_result(cfg, esc, log, timeout=15.0):
             log.warning("未填表也登进去了，本次使用客户端自己保存的账号密码")
             return True
@@ -416,7 +471,7 @@ def login(cfg, esc=None, status=None) -> bool:
     if not network_ok():
         log.warning("点登录前探测到萤石服务器不可达，仍先尝试一次再说")
 
-    _click_login(rect, esc, log)
+    _click_login(rect, esc, log, hwnd)
 
     if _wait_login_result(cfg, esc, log, timeout=12.0):
         return True
@@ -466,7 +521,7 @@ def login(cfg, esc=None, status=None) -> bool:
         hid.click(*_rel2abs(rect, (160, 462)))
         esc.sleep(0.30)
 
-        _click_login(rect, esc, log)
+        _click_login(rect, esc, log, hwnd)
         if _wait_login_result(cfg, esc, log, timeout=15.0):
             log.info(f"第 {i} 次网络重试登录成功")
             return True

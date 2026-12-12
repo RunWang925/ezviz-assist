@@ -94,8 +94,32 @@ def run_flow(cfg, esc, tst, log, stage):
 
     # 4) 进入视频监控页 → 轮巡
     st("轮巡")
+    _lock_cursor_if_needed(cfg, log)
     patrol.run(cfg, esc, st)
     tst.set(TITLE, "全屏四宫格已开始 · 轮巡中", "run")
+
+
+def _lock_cursor_if_needed(cfg, log):
+    """lock_input=true 时把光标限制在客户端窗口内（默认关）。
+
+    这不是 BlockInput：键盘完全不受影响，人的鼠标只是出不了客户端窗口。
+    真实目的是防止轮巡期间有人把鼠标点到别的程序上、把我们正在点的位置抢走。
+    进程退出时系统会自动解除；我们的 finally 里也会主动解除。
+    没开这个开关时靠 hid.click 的落点校验 + 重试吸收干扰，同样不会误点。
+    """
+    if not cfg.get("lock_input", False):
+        return
+    try:
+        mw = winapi.find_main_window()
+        if not mw:
+            return
+        hwnd, rect = mw
+        if hid.clip_to(rect):
+            log.info(f"已把光标限制在客户端窗口内 {rect}（lock_input=true）")
+        else:
+            log.warning("光标范围限制没设置成功，继续运行（不影响流程）")
+    except Exception as e:
+        log.warning(f"光标范围限制异常：{e}")
 
 
 def hide_console():

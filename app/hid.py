@@ -38,15 +38,58 @@ def last_action_age() -> float:
 
 
 # ---------------- 鼠标 ----------------
+#
+# 关键前提：mouse_event 按下/抬起时作用于**当时的光标位置**，不是我们想点的那个点。
+# SetCursorPos 和 mouse_event 之间只要有人挪一下鼠标，down/up 就落在别处 ——
+# 轻则点了没反应，重则点到别的按钮（关掉面板、切走页面、勾掉复选框）。
+# 所以每次点击必须「放好 → 回读确认 → 才按下」，放不住就放弃这次，交给上层重试。
+# 踩过的坑：客户机上人工动鼠标导致流程报错，就是这里没有回读确认。
+
+_interference = 0          # 被人工操作抢走光标的次数（只统计，用于日志和重试判断）
+
+
+def cursor_pos():
+    try:
+        return win32api.GetCursorPos()
+    except Exception:
+        return (-1, -1)
+
+
+def interference_count() -> int:
+    return _interference
+
+
+def reset_interference():
+    global _interference
+    _interference = 0
+
+
+def _place(x, y, tolerance=6, tries=3) -> bool:
+    """把光标放到 (x, y) 并确认真的在那儿。返回 False = 一直被人抢走。"""
+    global _interference
+    tx, ty = int(x), int(y)
+    for i in range(tries):
+        try:
+            win32api.SetCursorPos((tx, ty))
+        except Exception:
+            return False
+        time.sleep(0.02)
+        cx, cy = cursor_pos()
+        if abs(cx - tx) <= tolerance and abs(cy - ty) <= tolerance:
+            return True
+        if i < tries - 1:
+            time.sleep(0.06)
+    _interference += 1
+    return False
+
 
 def move(x: int, y: int, settle=0.12):
-    win32api.SetCursorPos((int(x), int(y)))
+    _place(x, y)
     time.sleep(settle)
     mark_action()
 
 
-def click(x: int, y: int, hold=0.06, after=0.10):
-    move(x, y)
+def _click_here(hold=0.06, after=0.10) -> None:
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
     time.sleep(hold)
     win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
@@ -54,8 +97,23 @@ def click(x: int, y: int, hold=0.06, after=0.10):
     mark_action()
 
 
-def double_click(x: int, y: int):
-    move(x, y)
+def click(x: int, y: int, hold=0.06, after=0.10) -> bool:
+    """点 (x, y)。返回 False 表示光标被别的操作抢走，这次没点（不要当成点成功）。"""
+    if not _place(x, y):
+        return False
+    time.sleep(0.09)                 # 原来是 move 的 settle，保留以免 Qt 吃掉点击
+    if not _place(x, y):             # 这 90ms 里可能又被人挪走
+        return False
+    _click_here(hold, after)
+    return True
+
+
+def double_click(x: int, y: int) -> bool:
+    if not _place(x, y):
+        return False
+    time.sleep(0.09)
+    if not _place(x, y):
+        return False
     for _ in range(2):
         win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
         time.sleep(0.03)
@@ -63,6 +121,32 @@ def double_click(x: int, y: int):
         time.sleep(0.05)
     time.sleep(0.15)
     mark_action()
+    return True
+
+
+# ---------------- 可选：把光标限制在客户端窗口内 ----------------
+#
+# 不是 BlockInput。BlockInput 要管理员权限，且我们进程若被强杀，用户的键鼠会一起被
+# 冻住——那是最糟的事故。ClipCursor 只是限制光标活动范围，进程消失时系统自动解除，
+# 键盘完全不受影响。默认关闭（lock_input=false），只在明确要「轮巡期间别碰电脑」时开。
+
+def clip_to(rect) -> bool:
+    """把光标限制在 rect 内。返回是否设置成功。"""
+    try:
+        l, t, r, b = (int(v) for v in rect)
+        if r - l < 50 or b - t < 50:
+            return False
+        box = (ctypes.c_long * 4)(l, t, r, b)
+        return bool(USER32.ClipCursor(box))
+    except Exception:
+        return False
+
+
+def clip_release():
+    try:
+        USER32.ClipCursor(None)
+    except Exception:
+        pass
 
 
 def park_cursor():
@@ -323,6 +407,7 @@ def select_all_and_clear(settle=0.2):
 
 def release_all():
     """无条件释放鼠标三键 + 所有修饰键。任何异常路径、程序退出前都必须调用。"""
+    clip_release()          # 先解除光标范围限制，否则用户鼠标被困在窗口里
     park_cursor()
     time.sleep(0.1)
     try:
