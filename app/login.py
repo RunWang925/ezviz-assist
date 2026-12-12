@@ -33,7 +33,6 @@
   网络能不能到萤石服务器是可以客观测出来的，而界面上的红字我们读不到（自绘）。
   探测走多路：DNS 解析 + TCP 443 直连，任一成功即判"网络通"。
 """
-import json
 import os
 import socket
 import sys
@@ -87,69 +86,9 @@ class NetworkUnavailable(RuntimeError):
     """网络不可达，重试次数用尽。需要用户自行处理网络。"""
 
 
-class LoginThrottled(RuntimeError):
-    """短时间内登录次数超限，主动停手防锁号。"""
-
-
-# ---------------- 登录频率护栏 ----------------
-# 2026-12-12：连续 21 次「杀客户端 → 冷启动 → 登录」之后，服务端开始返回
-# 「服务器开小差了~」，怀疑是登录频控。客户机上如果界面持续异常，L2/L3 那套
-# 重启重试会在几分钟内反复登录，真把客户账号锁掉的代价比「多等一会」大得多。
-# 所以这里做一道硬闸：默认 10 分钟内最多 3 次登录，超了直接抛 LoginThrottled，
-# 由主流程挂常驻提示条等人处理，绝不自动再来。
-
-RATE_WINDOW_SEC = 600
-RATE_FILE = "login_rate.json"
-
-
 def _base_dir():
     from .branding import data_dir
     return data_dir()
-
-
-def _rate_path():
-    return os.path.join(_base_dir(), "logs", RATE_FILE)
-
-
-def _load_attempts():
-    try:
-        with open(_rate_path(), encoding="utf-8") as f:
-            data = json.load(f)
-        now = time.time()
-        return [float(x) for x in data
-                if isinstance(x, (int, float)) and now - float(x) < RATE_WINDOW_SEC]
-    except Exception:
-        return []
-
-
-def _save_attempts(ts):
-    try:
-        path = _rate_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(ts, f)
-    except Exception:
-        pass
-
-
-def check_login_rate(cfg, log=None):
-    """登录前调用：超限抛 LoginThrottled，未超限则登记本次。limit<=0 关闭护栏。"""
-    limit = int(cfg.get("login_max_per_10min", 3) or 0)
-    if limit <= 0:
-        return
-    ts = _load_attempts()
-    if len(ts) >= limit:
-        wait = max(1, int((RATE_WINDOW_SEC - (time.time() - min(ts))) // 60) + 1)
-        if log:
-            log.warning(f"10 分钟内已登录 {len(ts)} 次（上限 {limit}），暂停自动登录")
-        raise LoginThrottled(
-            f"短时间内登录了 {len(ts)} 次，为防账号被风控已暂停自动登录。"
-            f"大约 {wait} 分钟后会自动恢复；期间可手动打开萤石云客户端确认状态。"
-        )
-    ts.append(time.time())
-    _save_attempts(ts)
-    if log:
-        log.info(f"登录频率检查通过（近 10 分钟第 {len(ts)}/{limit} 次）")
 
 
 # ---------------- 网络探测 ----------------
@@ -417,8 +356,6 @@ def login(cfg, esc=None, status=None) -> bool:
         return True
 
     log.info(f"登录窗已就位 rect={rect}")
-    # 防锁号硬闸：超限直接抛 LoginThrottled，连填表都不做
-    check_login_rate(cfg, log)
     winapi.focus_window(hwnd)
     esc.sleep(0.30)
 

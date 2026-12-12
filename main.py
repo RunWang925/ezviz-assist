@@ -291,7 +291,7 @@ def main() -> int:
             rc = 0
             break
 
-        except (login.LoginRejected, login.NetworkUnavailable, login.LoginThrottled,
+        except (login.LoginRejected, login.NetworkUnavailable,
                 patrol.PatrolError, navigate.PageError, launcher.LaunchError) as e:
             hid.release_all()
             hid.park_cursor()
