@@ -341,6 +341,17 @@ def selftest() -> int:
     except Exception as e:
         rec("数据目录可写", False, f"{type(e).__name__}: {e}")
 
+    # --- 5b. 剪贴板：账号密码只能靠粘贴写入（Qt WebEngine 输入框不吃逐字符输入）---
+    try:
+        from app import hid
+        okc, whyc = hid.clipboard_openable()
+        rec("剪贴板可用", okc,
+            "账号密码可以正常粘贴" if okc
+            else f"{whyc}（远控软件的「剪贴板同步」、剪贴板历史、终端管控都会占用；"
+                 f"程序已支持改用直输兜底，仍建议关掉剪贴板同步）")
+    except Exception as e:
+        rec("剪贴板可用", False, f"{type(e).__name__}: {e}")
+
     # --- 6. 萤石云客户端：没装就别指望能干活，但这不算环境故障 ---
     try:
         from app.config import DEFAULTS, Config as _Cfg

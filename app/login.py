@@ -214,13 +214,34 @@ def dump_probe(rect, out_path):
 
 # ---------------- 动作 ----------------
 
-def _paste_into(rect, rel, text, esc, tag):
-    hid.click(*_rel2abs(rect, rel))
-    esc.sleep(0.18)
-    hid.select_all_and_clear()
-    if not hid.paste_text(text):
-        raise RuntimeError(f"{tag}粘贴失败（剪贴板不可用）")
-    esc.sleep(0.22)
+def _paste_into(rect, rel, text, esc, tag, log=None):
+    """往一个输入框里填字。填失败会重试 3 轮，全失败才抛错。
+
+    客户机实测（2026-12-12 第一台）：剪贴板被远控软件/终端管控长期占用，
+    OpenClipboard 返回 ERROR_ACCESS_DENIED，旧代码一次失败就抛 RuntimeError
+    把整个流程停下。现在：剪贴板内部重试 8 次（约 1.4s）→ 失败改用 SendInput
+    逐字符直输 → 再失败用 WM_CHAR 直投焦点窗口 → 仍然不行才在这里重来一轮。
+    """
+    last = ""
+    for attempt in range(1, 4):
+        hid.click(*_rel2abs(rect, rel))
+        esc.sleep(0.18)
+        hid.select_all_and_clear()
+        ok, info = hid.paste_text(text)
+        if ok:
+            if info != "clip" and log:
+                log.warning(f"{tag}剪贴板不可用，已改用 {info} 直输（本机剪贴板被占用）")
+            esc.sleep(0.22)
+            return info
+        last = info
+        if log:
+            log.warning(f"{tag}第 {attempt} 次填入失败：{info}")
+        esc.sleep(0.5)
+    raise RuntimeError(
+        f"{tag}输入失败：剪贴板、直输、消息投递三条路都没把字打进去（{last}）。"
+        "常见原因是远控软件/剪贴板管理工具正占用剪贴板，或安全软件拦截了模拟输入。"
+        "可先关掉远控的「剪贴板同步」后重试，或在客户端里手动登录一次再启动本程序。"
+    )
 
 
 def _fill_credentials(cfg, rect, hwnd, esc, log):
@@ -238,14 +259,14 @@ def _fill_credentials(cfg, rect, hwnd, esc, log):
         ("account", REL["account"], cfg.account, "账号"),
         ("password", REL["password"], cfg.password, "密码"),
     ):
-        _paste_into(rect, rel, text, esc, tag)
+        _paste_into(rect, rel, text, esc, tag, log)
         n = text_pixels(rect, name)
         if n >= PIX_MIN_TEXT:
             log.info(f"{tag}已填入（像素 {n}）")
             continue
 
         log.warning(f"{tag}框像素只有 {n}，看起来没落字 → 对这一格补填一次")
-        _paste_into(rect, rel, text, esc, tag)
+        _paste_into(rect, rel, text, esc, tag, log)
         n2 = text_pixels(rect, name)
         log.info(f"{tag}补填后像素 {n2}")
         if n2 < 30:
@@ -378,7 +399,19 @@ def login(cfg, esc=None, status=None) -> bool:
     # 重填是幂等的（Ctrl+A → Delete → 粘贴），所以每次都填最稳，也少一个故障分支。
     if status:
         status(f"填写账号尾号 {cfg.account[-4:]}")
-    _fill_credentials(cfg, rect, hwnd, esc, log)
+    try:
+        _fill_credentials(cfg, rect, hwnd, esc, log)
+    except RuntimeError as e:
+        # 填不进去不等于登不进。我们每次都帮客户端勾上「记住密码」，所以客户端
+        # 自己很可能已经存着这套账号密码 —— 直接点登录一样能进。
+        # 客户机第一台就是卡在这里整条流程停掉；现在先进去，进不去才报错。
+        log.error(f"自动填表失败：{e}")
+        log.warning("改为直接点登录（依赖客户端自己保存的账号密码）")
+        _click_login(rect, esc, log)
+        if _wait_login_result(cfg, esc, log, timeout=15.0):
+            log.warning("未填表也登进去了，本次使用客户端自己保存的账号密码")
+            return True
+        raise
 
     if not network_ok():
         log.warning("点登录前探测到萤石服务器不可达，仍先尝试一次再说")
